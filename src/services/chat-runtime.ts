@@ -54,6 +54,7 @@ function activeToolNames(sessionId?: string): string[] {
     ];
 }
 
+const TOOL_DEFINITIONS_TOKEN_CACHE_MAX_ENTRIES = 256;
 const toolDefinitionsTokenCache = new Map<string, number>();
 
 /**
@@ -75,6 +76,10 @@ export async function getToolDefinitionsTokens(
     const cached = toolDefinitionsTokenCache.get(key);
     if (cached !== undefined) return cached;
     const tokens = await countTextTokens(json, model);
+    if (!toolDefinitionsTokenCache.has(key) && toolDefinitionsTokenCache.size >= TOOL_DEFINITIONS_TOKEN_CACHE_MAX_ENTRIES) {
+        const oldest = toolDefinitionsTokenCache.keys().next().value;
+        if (oldest !== undefined) toolDefinitionsTokenCache.delete(oldest);
+    }
     toolDefinitionsTokenCache.set(key, tokens);
     return tokens;
 }

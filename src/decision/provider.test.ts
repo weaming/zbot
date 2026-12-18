@@ -1,11 +1,10 @@
 /**
- * provider 的网络行为测试：用注入的假 axios 实例，不打真实网络。
+ * provider 的网络行为测试：用注入的假 HTTP 客户端，不打真实网络。
  */
 
 import { describe, expect, test } from "bun:test";
-import type { AxiosInstance } from "axios";
 import { DecisionError } from "./errors.js";
-import { DecisionProvider } from "./provider.js";
+import { DecisionProvider, type DecisionHttpClient } from "./provider.js";
 import type { DecisionRequest } from "./types.js";
 
 const REQUEST: DecisionRequest = {
@@ -21,16 +20,16 @@ function okBody() {
     };
 }
 
-/** 按预设序列返回响应的假 axios。 */
-function fakeHttp(responses: Array<{ status: number; data: unknown; headers?: Record<string, string> }>): AxiosInstance {
+/** 按预设序列返回响应的假 HTTP 客户端。 */
+function fakeHttp(responses: Array<{ status: number; data: unknown; headers?: Record<string, string> }>): DecisionHttpClient {
     let index = 0;
     return {
         post: async () => {
-            const resp = responses[Math.min(index, responses.length - 1)];
+            const resp = responses[Math.min(index, responses.length - 1)]!;
             index++;
             return { status: resp.status, data: resp.data, headers: resp.headers ?? {} };
         },
-    } as unknown as AxiosInstance;
+    };
 }
 
 function provider(responses: Parameters<typeof fakeHttp>[0], maxRetries = 2): DecisionProvider {

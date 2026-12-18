@@ -397,17 +397,14 @@ function PeerResult({ event }: { event: AgentEvent }) {
     );
 }
 
-export const Timeline = memo(function Timeline({
+const TimelineHistory = memo(function TimelineHistory({
     events,
-    live,
     onLoadArguments,
 }: {
     events: AgentEvent[];
-    live?: { text: string; thinking: boolean };
     /** 长参数不在事件里：展开某次调用时按需拉原文 */
     onLoadArguments?: (seq: number, callId?: string) => Promise<string>;
 }) {
-    // 索引随 events 缓存：流式增量只重渲染 live 块，不必每 80ms 重扫整条历史
     const { callNames, callResults, committedTurns, pendingThinkSeq, firstUserSeq } = useMemo(() => {
         // 工具输出只有 tool_call_id，先扫一遍建立 id → 名字/结果的映射。
         // 结果回填到发起它的那个工具块上，时间线里不再单独占一行。
@@ -578,15 +575,29 @@ export const Timeline = memo(function Timeline({
         }
     }
 
-    // 正在发生的回合：正文边到边渲染；只收到推理增量时显示「思考中」
-    if (live && (live.text || live.thinking)) {
-        nodes.push(
-            <div key="live" className="flex flex-col gap-1">
-                {live.thinking && <Thinking />}
-                {live.text && <MarkdownBlock content={live.text} />}
-            </div>,
-        );
-    }
+    return <>{nodes}</>;
+});
 
-    return <div className="flex flex-col gap-2.5">{nodes}</div>;
+export const Timeline = memo(function Timeline({
+    events,
+    live,
+    onLoadArguments,
+}: {
+    events: AgentEvent[];
+    live?: { text: string; thinking: boolean };
+    /** 长参数不在事件里：展开某次调用时按需拉原文 */
+    onLoadArguments?: (seq: number, callId?: string) => Promise<string>;
+}) {
+    return (
+        <div className="flex flex-col gap-2.5">
+            {/* 历史区域按 events/onLoadArguments 独立记忆化：流式增量只重渲染下方 live 块 */}
+            <TimelineHistory events={events} onLoadArguments={onLoadArguments} />
+            {live && (live.text || live.thinking) && (
+                <div className="flex flex-col gap-1">
+                    {live.thinking && <Thinking />}
+                    {live.text && <MarkdownBlock content={live.text} />}
+                </div>
+            )}
+        </div>
+    );
 });

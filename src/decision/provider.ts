@@ -6,9 +6,22 @@
  * 因此由基类统一实现重试、退避与错误归一化。
  */
 
-import axios, { AxiosError, type AxiosInstance } from "axios";
 import { DecisionError, isRetriableStatus, parseApiError, parseRetryAfter } from "./errors.js";
 import type { DecisionRequest, DecisionResult } from "./types.js";
+
+export interface DecisionHttpResponse {
+    status: number;
+    data: unknown;
+    headers: Record<string, string | undefined>;
+}
+
+export interface DecisionHttpClient {
+    post(
+        url: string,
+        body: unknown,
+        options: { headers: Record<string, string>; timeoutMs: number },
+    ): Promise<DecisionHttpResponse>;
+}
 
 export interface ProviderOptions {
     /** 端点根地址，例如 https://api.liquid.ai */
@@ -24,13 +37,39 @@ export interface ProviderOptions {
     backoffMs?: number;
     /** 自定义请求头。 */
     headers?: Record<string, string>;
-    /** 注入自定义 axios 实例（测试用）。 */
-    http?: AxiosInstance;
+    /** 注入自定义 HTTP 客户端（测试用）。 */
+    http?: DecisionHttpClient;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_BACKOFF_MS = 800;
+
+/** 默认基于原生 fetch 的 HTTP 客户端。 */
+const defaultHttpClient: DecisionHttpClient = {
+    async post(url, body, options): Promise<DecisionHttpResponse> {
+        const resp = await fetch(url, {
+            method: "POST",
+            headers: options.headers,
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(options.timeoutMs),
+        });
+        const headers: Record<string, string> = {};
+        resp.headers.forEach((value, key) => {
+            headers[key.toLowerCase()] = value;
+        });
+        const text = await resp.text();
+        let data: unknown = text;
+        if (text) {
+            try {
+                data = JSON.parse(text);
+            } catch {
+                // 非 JSON 响应体保留原文本，交由 parseApiError / normalize 处理
+            }
+        }
+        return { status: resp.status, data, headers };
+    },
+};
 
 /** System One 请求体（各 provider 一致）。 */
 interface SystemOneBody {
@@ -59,7 +98,7 @@ export class DecisionProvider {
     protected readonly timeoutMs: number;
     protected readonly maxRetries: number;
     protected readonly backoffMs: number;
-    protected readonly http: AxiosInstance;
+    protected readonly http: DecisionHttpClient;
     protected readonly extraHeaders: Record<string, string>;
 
     constructor(name: string, options: ProviderOptions) {
@@ -70,7 +109,7 @@ export class DecisionProvider {
         this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
         this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
         this.backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS;
-        this.http = options.http ?? axios.create();
+        this.http = options.http ?? defaultHttpClient;
         this.extraHeaders = options.headers ?? {};
     }
 
@@ -99,25 +138,24 @@ export class DecisionProvider {
         if (request.state !== undefined && request.state !== null) body.state = request.state;
         if (request.images?.length) body.images = request.images;
 
-        const timeout = request.timeoutMs ?? this.timeoutMs;
+        const timeoutMs = request.timeoutMs ?? this.timeoutMs;
         const url = `${this.baseUrl}${this.endpointPath()}`;
         const startedAt = Date.now();
 
         let lastError: unknown;
         for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
             try {
-                const resp = await this.http.post<SystemOneResponse>(url, body, {
+                const resp = await this.http.post(url, body, {
                     headers: {
                         "Content-Type": "application/json",
                         ...this.authHeaders(),
                         ...this.extraHeaders,
                     },
-                    timeout,
-                    validateStatus: () => true,
+                    timeoutMs,
                 });
 
                 if (resp.status >= 200 && resp.status < 300) {
-                    return this.normalize(resp.data, model, Date.now() - startedAt, attempt);
+                    return this.normalize(resp.data as SystemOneResponse, model, Date.now() - startedAt, attempt);
                 }
 
                 const { message, code } = parseApiError(resp.status, resp.data);
@@ -168,21 +206,20 @@ export class DecisionProvider {
     }
 }
 
-/** 把 axios 网络错误转成可读的 DecisionError。 */
+/** 把网络/超时错误转成可读的 DecisionError。 */
 function toNetworkError(name: string, error: unknown): DecisionError {
-    if (axios.isAxiosError(error)) {
-        const axErr = error as AxiosError;
-        const code = axErr.code ?? "network_error";
-        const status = axErr.response?.status ?? 0;
-        const isTimeout = code === "ECONNABORTED" || code === "ETIMEDOUT";
-        return new DecisionError(
-            `[${name}] ${isTimeout ? "请求超时" : axErr.message}`,
-            status,
-            code,
-            isTimeout || status === 0,
-        );
-    }
-    return new DecisionError(`[${name}] ${(error as Error)?.message ?? "未知错误"}`, 0, undefined, true);
+    const err = error as { name?: string; code?: string; message?: string } | undefined;
+    const isTimeout = err?.name === "TimeoutError"
+        || err?.name === "AbortError"
+        || err?.code === "ECONNABORTED"
+        || err?.code === "ETIMEDOUT";
+    const code = isTimeout ? "ETIMEDOUT" : (err?.code ?? "network_error");
+    return new DecisionError(
+        `[${name}] ${isTimeout ? "请求超时" : (err?.message ?? "未知错误")}`,
+        0,
+        code,
+        true,
+    );
 }
 
 function sleep(ms: number): Promise<void> {

@@ -209,8 +209,11 @@ export class SessionReplay {
     async writeSnapshotIfDue(sessionId: string, session: Session): Promise<void> {
         const lastSeq = await this.eventLog.lastSeq(sessionId);
         if (lastSeq === 0) return;
+        const cachedSnapshotSeq = this.snapshotSeq.get(sessionId);
+        // 内存缓存已经说明未达间隔时直接返回，避免每回合都打开快照文件头
+        if (cachedSnapshotSeq !== undefined && lastSeq - cachedSnapshotSeq < SNAPSHOT_INTERVAL) return;
         if (lastSeq - (await this.lastSnapshotSeq(sessionId)) < SNAPSHOT_INTERVAL) return;
-        const tail = await this.eventLog.read(sessionId, lastSeq, 1);
+        const tail = await this.eventLog.read(sessionId, lastSeq, 1, { persistedOnly: true });
         // 读不到尾巴（半行/并发截断）时不能当成安全边界：否则会在回合中途落快照，
         // 让本回合的用户消息落在边界之前、重放时丢失
         if (!tail[0] || !SNAPSHOT_SAFE_EVENT_TYPES.has(tail[0].type)) return;
@@ -224,7 +227,7 @@ export class SessionReplay {
         await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
         const tempPath = `${filePath}.${process.pid}.${createUlid()}.tmp`;
         try {
-            await fs.promises.writeFile(tempPath, JSON.stringify(snapshot, null, 2), "utf8");
+            await fs.promises.writeFile(tempPath, JSON.stringify(snapshot), "utf8");
             await fs.promises.rename(tempPath, filePath);
             this.rememberSnapshotSeq(sessionId, lastSeq);
         } finally {

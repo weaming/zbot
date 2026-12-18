@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import axios from "axios";
 import type {
     DeepSeekFileContent,
     ImageAssetRef,
@@ -288,23 +287,50 @@ async function readImageUrl(image: ImageUrlRef): Promise<ImageDataRef> {
 
 /** 外链图片按 32 MiB / 60 秒约束下载，避免超大响应拖垮进程。 */
 async function downloadImage(url: string): Promise<Buffer> {
-    let response;
+    let response: Response;
     try {
-        response = await axios.get<ArrayBuffer>(url, {
-            responseType: "arraybuffer",
-            timeout: IMAGE_DOWNLOAD_TIMEOUT_MS,
-            maxContentLength: MAX_IMAGE_BYTES,
-            maxBodyLength: MAX_IMAGE_BYTES,
-        });
+        response = await fetch(url, { signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS) });
     } catch (error: any) {
-        const status = error.response?.status ? `HTTP ${error.response.status}: ` : "";
-        throw new Error(`图片下载失败（${status}${error.message}）：${url}`);
+        throw new Error(`图片下载失败（${error?.message ?? String(error)}）：${url}`);
     }
 
-    const data = Buffer.from(response.data);
-    if (data.length === 0) throw new Error(`图片内容为空：${url}`);
-    if (data.length > MAX_IMAGE_BYTES) throw new Error(`图片大小超过 32 MiB：${url}`);
-    return data;
+    if (!response.ok) {
+        throw new Error(`图片下载失败（HTTP ${response.status}: ${response.statusText}）：${url}`);
+    }
+
+    const contentLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`图片大小超过 32 MiB：${url}`);
+    }
+
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    if (response.body) {
+        const reader = response.body.getReader();
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_IMAGE_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    throw new Error(`图片大小超过 32 MiB：${url}`);
+                }
+                chunks.push(value);
+            }
+        } finally {
+            reader.releaseLock();
+        }
+    } else {
+        const buf = new Uint8Array(await response.arrayBuffer());
+        totalBytes = buf.byteLength;
+        if (totalBytes > MAX_IMAGE_BYTES) throw new Error(`图片大小超过 32 MiB：${url}`);
+        chunks.push(buf);
+    }
+
+    if (totalBytes === 0) throw new Error(`图片内容为空：${url}`);
+    return Buffer.concat(chunks, totalBytes);
 }
 
 /** 引用里声明了 image/* 就用它，否则按文件头识别，识别不出按二进制上传。 */
@@ -360,27 +386,29 @@ export async function uploadDeepSeekFileData(
         Buffer.from(`\r\n--${boundary}--\r\n`),
     ]);
 
-    let response;
+    let response: Response;
     try {
-        response = await axios.post<DeepSeekFileResponse>(filesAPI, body, {
-            timeout: 10 * 60 * 1000,
-            maxBodyLength: body.length,
+        response = await fetch(filesAPI, {
+            method: "POST",
+            body,
+            signal: AbortSignal.timeout(10 * 60 * 1000),
             headers: {
                 "Content-Type": `multipart/form-data; boundary=${boundary}`,
                 "Content-Length": String(body.length),
                 ...(options?.apiKey?.trim() ? { Authorization: `Bearer ${options.apiKey.trim()}` } : {}),
             },
-            proxy: false,
         });
     } catch (error: any) {
-        const status = error.response?.status ? `HTTP ${error.response.status}: ` : "";
-        const detail = typeof error.response?.data === "string"
-            ? error.response.data
-            : error.message;
-        throw new Error(`DeepSeek Files API 上传失败（${status}${detail}）`);
+        throw new Error(`DeepSeek Files API 上传失败（${error?.message ?? String(error)}）`);
     }
 
-    const fileID = response.data.id || response.data.file_id;
+    if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new Error(`DeepSeek Files API 上传失败（HTTP ${response.status}: ${detail || response.statusText}）`);
+    }
+
+    const payload = (await response.json()) as DeepSeekFileResponse;
+    const fileID = payload?.id || payload?.file_id;
     if (!fileID) {
         throw new Error("DeepSeek Files API 响应缺少 file_id");
     }

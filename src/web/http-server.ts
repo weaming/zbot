@@ -110,20 +110,21 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
     ".webp": "image/webp",
 };
 
-/** 按 id 找落盘的图片文件（id 里不含扩展名，需要扫目录匹配）。 */
-function findImageAsset(id: string): { path: string; mimeType: string } | undefined {
+const IMAGE_EXTENSIONS = Object.entries(IMAGE_MIME_BY_EXT);
+
+/** 按 id 异步探测落盘的图片文件（直接检查 4 种已知后缀，避免同步扫目录）。 */
+async function findImageAsset(id: string): Promise<{ path: string; mimeType: string } | undefined> {
     const dir = imageAssetDir();
-    let names: string[];
-    try {
-        names = fs.readdirSync(dir);
-    } catch {
-        return undefined;
+    for (const [ext, mimeType] of IMAGE_EXTENSIONS) {
+        const candidate = path.join(dir, `${id}${ext}`);
+        try {
+            await fs.promises.access(candidate, fs.constants.R_OK);
+            return { path: candidate, mimeType };
+        } catch {
+            // 尝试下一种扩展名
+        }
     }
-    const name = names.find(item => item.startsWith(`${id}.`));
-    if (!name) return undefined;
-    const mimeType = IMAGE_MIME_BY_EXT[path.extname(name).toLowerCase()];
-    if (!mimeType) return undefined;
-    return { path: path.join(dir, name), mimeType };
+    return undefined;
 }
 
 const DIR_SUGGEST_LIMIT = 20;
@@ -140,7 +141,7 @@ function expandPathInput(input: string): string {
  * 目录补全：把输入拆成「父目录 + 前缀」，返回匹配的子目录。
  * 只读目录名，不碰文件内容；返回时把 home 前缀缩成 `~`，与用户输入保持一致。
  */
-function suggestDirs(rawInput: string): string[] {
+async function suggestDirs(rawInput: string): Promise<string[]> {
     const trimmed = rawInput.trim();
     const endsWithSep = /[\\/]$/.test(trimmed);
     const absolute = expandPathInput(trimmed);
@@ -149,7 +150,7 @@ function suggestDirs(rawInput: string): string[] {
 
     let entries: fs.Dirent[];
     try {
-        entries = fs.readdirSync(base, { withFileTypes: true });
+        entries = await fs.promises.readdir(base, { withFileTypes: true });
     } catch {
         return [];
     }
@@ -286,9 +287,9 @@ export function startHttpServer(options: HttpServerOptions): HttpServerHandle {
                 }
                 if (req.method === "GET" && apiPath[1]) {
                     if (!IMAGE_ID_PATTERN.test(apiPath[1])) return fail("非法图片 id", 400);
-                    const found = findImageAsset(apiPath[1]);
+                    const found = await findImageAsset(apiPath[1]);
                     if (!found) return fail("图片不存在", 404);
-                    return new Response(fs.readFileSync(found.path), {
+                    return new Response(await fs.promises.readFile(found.path), {
                         headers: { "content-type": found.mimeType, "cache-control": "private, max-age=86400" },
                     });
                 }
@@ -298,7 +299,7 @@ export function startHttpServer(options: HttpServerOptions): HttpServerHandle {
             // 目录补全：新建任务的工作目录输入框用
             if (apiPath[0] === "fs" && apiPath[1] === "dirs") {
                 if (req.method !== "GET") return fail("不支持的方法", 405);
-                return json(suggestDirs(url.searchParams.get("path") ?? ""));
+                return json(await suggestDirs(url.searchParams.get("path") ?? ""));
             }
 
             if (apiPath[0] === "jobs") {
@@ -333,7 +334,9 @@ export function startHttpServer(options: HttpServerOptions): HttpServerHandle {
                 const action = apiPath[2];
 
                 if (!action && req.method === "GET") {
-                    const summary = (await host.listSessions()).find(item => item.sessionId === sessionId);
+                    const summary = host.getSessionSummary
+                        ? await host.getSessionSummary(sessionId)
+                        : (await host.listSessions()).find(item => item.sessionId === sessionId);
                     return summary ? json(summary) : fail("会话不存在", 404);
                 }
 

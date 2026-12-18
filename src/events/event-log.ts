@@ -26,6 +26,9 @@ const PAGE_WINDOW_MAX_BYTES = 8 * 1024 * 1024;
  */
 const STREAM_FLUSH_MS = 1000;
 
+/** seqCache 内存缓存上限，避免长驻进程随历史会话无限增长。 */
+const SEQ_CACHE_MAX_ENTRIES = 512;
+
 /** pending 流文件的一行：一个请求里连续的若干 delta。片段不占主日志 seq。 */
 interface StreamBatch {
     ts: string;
@@ -63,10 +66,51 @@ export interface ScannedEvent {
 
 export class EventLog {
     private readonly seqCache = new Map<string, number>();
+    private readonly ensuredDirs = new Set<string>();
     private readonly appendLocks = new Map<string, Promise<void>>();
     private readonly streamStates = new Map<string, StreamState>();
     /** 实时订阅者：只推持久化事件（新增即推），瞬态流式片段不在此列。 */
     private readonly listeners = new Set<EventLogListener>();
+
+    private rememberSeq(sessionId: string, seq: number): void {
+        if (!this.seqCache.has(sessionId) && this.seqCache.size >= SEQ_CACHE_MAX_ENTRIES) {
+            const oldest = this.seqCache.keys().next().value;
+            if (oldest !== undefined) this.seqCache.delete(oldest);
+        }
+        this.seqCache.set(sessionId, seq);
+    }
+
+    private async withSessionLock<R>(sessionId: string, task: () => Promise<R>): Promise<R> {
+        const previous = this.appendLocks.get(sessionId) ?? Promise.resolve();
+        let release!: () => void;
+        const current = new Promise<void>(resolve => { release = resolve; });
+        const queued = previous.then(() => current);
+        this.appendLocks.set(sessionId, queued);
+        await previous;
+        try {
+            return await task();
+        } finally {
+            release();
+            if (this.appendLocks.get(sessionId) === queued) this.appendLocks.delete(sessionId);
+        }
+    }
+
+    private async appendFileEnsuringDir(filePath: string, content: string): Promise<void> {
+        const dir = path.dirname(filePath);
+        if (!this.ensuredDirs.has(dir)) {
+            await fs.promises.mkdir(dir, { recursive: true });
+            this.ensuredDirs.add(dir);
+        }
+        try {
+            await fs.promises.appendFile(filePath, content, "utf8");
+        } catch (error: any) {
+            if (error?.code !== "ENOENT") throw error;
+            // 目录在运行期间被外部清理时重建再写一次
+            await fs.promises.mkdir(dir, { recursive: true });
+            this.ensuredDirs.add(dir);
+            await fs.promises.appendFile(filePath, content, "utf8");
+        }
+    }
 
     /** 订阅持久化事件（append 成功后立即推送）；返回取消订阅函数。 */
     subscribe(listener: EventLogListener): () => void {
@@ -124,7 +168,7 @@ export class EventLog {
         }
 
         const seq = await readLastSeqFromTail(this.eventFilePath(sessionId));
-        this.seqCache.set(sessionId, seq);
+        this.rememberSeq(sessionId, seq);
         return seq;
     }
 
@@ -289,15 +333,7 @@ export class EventLog {
         type: T,
         payload: AgentEventPayloads[T],
     ): Promise<AgentEvent> {
-        const previous = this.appendLocks.get(sessionId) ?? Promise.resolve();
-        let release!: () => void;
-        const current = new Promise<void>(resolve => { release = resolve; });
-        const queued = previous.then(() => current);
-        this.appendLocks.set(sessionId, queued);
-        await previous;
-
-        let appended: AgentEvent | undefined;
-        try {
+        const appended = await this.withSessionLock(sessionId, async () => {
             const seq = (await this.lastSeq(sessionId)) + 1;
             const event = {
                 seq,
@@ -308,17 +344,13 @@ export class EventLog {
             } as AgentEvent;
 
             const filePath = this.eventFilePath(sessionId);
-            await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-            await fs.promises.appendFile(filePath, JSON.stringify(event) + "\n", "utf8");
-            this.seqCache.set(sessionId, seq);
-            appended = event;
+            await this.appendFileEnsuringDir(filePath, JSON.stringify(event) + "\n");
+            this.rememberSeq(sessionId, seq);
             return event;
-        } finally {
-            release();
-            if (this.appendLocks.get(sessionId) === queued) this.appendLocks.delete(sessionId);
-            // 广播放到锁释放之后：订阅者若在回调里 await 同一会话的 append，不会与本次写入互锁
-            if (appended) this.emit(sessionId, appended);
-        }
+        });
+        // 广播放到锁释放之后：订阅者若在回调里 await 同一会话的 append，不会与本次写入互锁
+        this.emit(sessionId, appended);
+        return appended;
     }
 
     /**
@@ -383,37 +415,51 @@ export class EventLog {
      */
     async scan(sessionId: string, decodeTypes: ReadonlySet<string>): Promise<ScannedEvent[] | null> {
         const filePath = this.eventFilePath(sessionId);
-        const text = await readFileIfExists(filePath);
-        if (!text) return [];
-
-        const records: ScannedEvent[] = [];
-        for (const line of text.split("\n")) {
-            // 空行是常态（每行都以 \n 结尾），先走零分配的快路径，空白行再退回去 trim
-            if (line === "") continue;
-            const head = parseEventLineHead(line);
-            if (!head) {
-                if (line.trim() === "") continue;
-                return null;
-            }
-            // 行首可读但整行不完整（append 中断留下的半行）：与全量读取一致地跳过
-            if (!line.endsWith("}") && !line.trimEnd().endsWith("}")) {
-                console.warn(`[EventLog] 跳过损坏事件行 (${path.basename(filePath)}): ${line.slice(0, 120)}`);
-                continue;
-            }
-            if (!decodeTypes.has(head.type)) {
-                records.push(head);
-                continue;
-            }
-            let payload: unknown;
-            try {
-                payload = JSON.parse(line).payload;
-            } catch {
-                console.warn(`[EventLog] 跳过损坏事件行 (${path.basename(filePath)}): ${line.slice(0, 120)}`);
-                continue;
-            }
-            records.push({ ...head, payload });
+        let handle: fs.promises.FileHandle;
+        try {
+            handle = await fs.promises.open(filePath, "r");
+        } catch (error: any) {
+            if (error?.code === "ENOENT") return [];
+            throw error;
         }
-        return records;
+
+        const stream = handle.createReadStream({ encoding: "utf8" });
+        const lines = createInterface({ input: stream, crlfDelay: Infinity });
+        const records: ScannedEvent[] = [];
+        const fileName = path.basename(filePath);
+        try {
+            for await (const line of lines) {
+                // 空行是常态，先走零分配快路径，空白行再退回去 trim
+                if (line === "") continue;
+                const head = parseEventLineHead(line);
+                if (!head) {
+                    if (line.trim() === "") continue;
+                    return null;
+                }
+                // 行首可读但整行不完整（append 中断留下的半行）：与全量读取一致地跳过
+                if (!line.endsWith("}") && !line.trimEnd().endsWith("}")) {
+                    console.warn(`[EventLog] 跳过损坏事件行 (${fileName}): ${line.slice(0, 120)}`);
+                    continue;
+                }
+                if (!decodeTypes.has(head.type)) {
+                    records.push(head);
+                    continue;
+                }
+                let payload: unknown;
+                try {
+                    payload = JSON.parse(line).payload;
+                } catch {
+                    console.warn(`[EventLog] 跳过损坏事件行 (${fileName}): ${line.slice(0, 120)}`);
+                    continue;
+                }
+                records.push({ ...head, payload });
+            }
+            return records;
+        } finally {
+            lines.close();
+            stream.destroy();
+            await handle.close().catch(() => {});
+        }
     }
 
     /**
@@ -471,25 +517,35 @@ export class EventLog {
 
     /** 截断日志到 upToSeq（时间点恢复 = 该点之后的未来全部作废）。 */
     async truncate(sessionId: string, upToSeq: number): Promise<void> {
-        const filePath = this.eventFilePath(sessionId);
-        const text = await readFileIfExists(filePath);
-        if (!text) return;
+        const truncated = await this.withSessionLock(sessionId, async () => {
+            const filePath = this.eventFilePath(sessionId);
+            const text = await readFileIfExists(filePath);
+            if (!text) return false;
 
-        const keptLines: string[] = [];
-        for (const line of text.split("\n")) {
-            if (!line.trim()) continue;
-            try {
-                const event = JSON.parse(line) as AgentEvent;
-                if (event.seq <= upToSeq) keptLines.push(line);
-            } catch {
-                continue;
+            const keptLines: string[] = [];
+            for (const line of text.split("\n")) {
+                if (!line.trim()) continue;
+                try {
+                    const event = JSON.parse(line) as AgentEvent;
+                    if (event.seq <= upToSeq) keptLines.push(line);
+                } catch {
+                    continue;
+                }
             }
-        }
-        await fs.promises.writeFile(filePath, keptLines.join("\n") + "\n", "utf8");
-        this.seqCache.set(sessionId, upToSeq);
-        // 截断到过去：pending 里的流式片段属于被作废的未来回合
-        await this.clearStream(sessionId);
-        this.emit(sessionId, null);
+            const content = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
+            const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+            try {
+                await fs.promises.writeFile(tempPath, content, "utf8");
+                await fs.promises.rename(tempPath, filePath);
+            } finally {
+                await fs.promises.rm(tempPath, { force: true });
+            }
+            this.rememberSeq(sessionId, upToSeq);
+            // 截断到过去：pending 里的流式片段属于被作废的未来回合
+            await this.clearStream(sessionId);
+            return true;
+        });
+        if (truncated) this.emit(sessionId, null);
     }
 
     /** 删除会话的完整事件日志（/delete 彻底删除）。 */
@@ -529,24 +585,26 @@ async function readLastSeqFromTail(filePath: string): Promise<number> {
     try {
         let { size } = await handle.stat();
         let window = TAIL_WINDOW_BYTES;
-        let rest = "";
+        let rest = Buffer.alloc(0);
         while (size > 0) {
             const length = Math.min(window, size);
             const start = size - length;
             const buffer = Buffer.allocUnsafe(length);
             const { bytesRead } = await handle.read(buffer, 0, length, start);
-            // rest 是上次已读部分里属于最后一行之后的内容，需与本次拼接
-            const text = buffer.subarray(0, bytesRead).toString("utf8") + rest;
-            const lines = text.split("\n");
-            // 窗口没覆盖到文件头时，首行很可能是被截断的半行
-            const skipFirst = start > 0;
-            for (let index = lines.length - 1; index >= (skipFirst ? 1 : 0); index--) {
+            // 按字节拼接再切行，避免跨窗口的多字节 UTF-8 字符被截断成 U+FFFD
+            const chunk = Buffer.concat([buffer.subarray(0, bytesRead), rest]);
+            let bodyStart = 0;
+            if (start > 0) {
+                const firstNewline = chunk.indexOf(0x0A);
+                bodyStart = firstNewline === -1 ? chunk.length : firstNewline + 1;
+            }
+            rest = Buffer.from(chunk.subarray(0, bodyStart));
+            const lines = chunk.subarray(bodyStart).toString("utf8").split("\n");
+            for (let index = lines.length - 1; index >= 0; index--) {
                 const seq = parseSeq(lines[index]);
                 if (seq !== undefined) return seq;
             }
-            if (!skipFirst) break;
-            // 整窗都没有有效事件：保留首行（可能是跨窗口的一条）继续往前
-            rest = lines[0];
+            if (start === 0) break;
             size = start;
             if (window >= TAIL_WINDOW_MAX_BYTES) {
                 // 兜底：窗口已达上限，换整文件扫描，保证结果正确而非静默返回 0

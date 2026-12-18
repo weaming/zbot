@@ -49,12 +49,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at TEXT,
     finished_at TEXT,
     error TEXT,
-    retried_from TEXT
+    retried_from TEXT,
+    archived_at TEXT,
+    auto_start INTEGER NOT NULL DEFAULT 1
 );
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency
     ON jobs(source, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS jobs_workspace ON jobs(workspace, state);
+CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS job_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -213,7 +216,25 @@ export class JobStore {
         this.db.exec("PRAGMA journal_mode = WAL;");
         this.db.exec("PRAGMA busy_timeout = 5000;");
         this.db.exec(SCHEMA);
+        this.migrateSchema();
         this.now = options.now ?? (() => new Date());
+    }
+
+    /** 旧库增量迁移：补齐 archived_at / auto_start 索引列并回填历史记录。 */
+    private migrateSchema(): void {
+        const columns = new Set(
+            this.db.query<{ name: string }>("PRAGMA table_info(jobs)").all().map(col => col.name),
+        );
+        if (!columns.has("archived_at")) {
+            this.db.exec("ALTER TABLE jobs ADD COLUMN archived_at TEXT;");
+            this.db.exec("UPDATE jobs SET archived_at = json_extract(input, '$.archivedAt') WHERE json_extract(input, '$.archivedAt') IS NOT NULL;");
+        }
+        if (!columns.has("auto_start")) {
+            this.db.exec("ALTER TABLE jobs ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 1;");
+            this.db.exec("UPDATE jobs SET auto_start = CASE WHEN COALESCE(json_extract(input, '$.autoStart'), 1) = 1 THEN 1 ELSE 0 END;");
+        }
+        this.db.exec("CREATE INDEX IF NOT EXISTS jobs_active_created ON jobs(archived_at, created_at DESC);");
+        this.db.exec("CREATE INDEX IF NOT EXISTS jobs_claim ON jobs(state, auto_start, archived_at, priority DESC, created_at ASC);");
     }
 
     private isoNow(at: Date = this.now()): string {
@@ -255,11 +276,12 @@ export class JobStore {
             column: request.input.column ?? "todo",
             autoStart: request.input.autoStart ?? false,
         };
-        try {
+        let createdEvent: JobEvent;
+        const insertJobAndEvent = this.db.transaction(() => {
             this.db.run(
                 `INSERT INTO jobs (id, source, idempotency_key, workspace, input, state, priority,
-                                   attempts, max_attempts, created_at, retried_from)
-                 VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?)`,
+                                   attempts, max_attempts, created_at, retried_from, archived_at, auto_start)
+                 VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?, ?, ?)`,
                 [
                     id,
                     request.source,
@@ -270,8 +292,18 @@ export class JobStore {
                     maxAttempts,
                     this.isoNow(),
                     request.retriedFrom ?? null,
+                    input.archivedAt ?? null,
+                    input.autoStart === false ? 0 : 1,
                 ],
             );
+            return this.insertEvent(id, "job_created", {
+                workspace: request.input.workspace,
+                prompt: request.input.prompt,
+                priority: request.input.priority ?? 0,
+            });
+        });
+        try {
+            createdEvent = insertJobAndEvent();
         } catch (error) {
             if (key) {
                 const raced = this.findByIdempotency(request.source, key);
@@ -280,11 +312,7 @@ export class JobStore {
             throw error;
         }
 
-        this.appendEvent(id, "job_created", {
-            workspace: request.input.workspace,
-            prompt: request.input.prompt,
-            priority: request.input.priority ?? 0,
-        });
+        this.emitEvent(createdEvent);
         return { job: this.getOrThrow(id), created: true };
     }
 
@@ -309,8 +337,8 @@ export class JobStore {
     list(filter: { states?: JobState[]; limit?: number; includeArchived?: boolean } = {}): JobRecord[] {
         const limit = filter.limit ?? 200;
         const states = filter.states;
-        // 归档是正交属性：默认不返回，需要时显式带上
-        const archivedClause = filter.includeArchived ? "" : " AND json_extract(input, '$.archivedAt') IS NULL";
+        // 归档是正交属性：默认不返回，需要时显式带上（走 archived_at 索引列）
+        const archivedClause = filter.includeArchived ? "" : " AND archived_at IS NULL";
         if (states?.length) {
             const placeholders = states.map(() => "?").join(", ");
             const rows = this.db
@@ -321,8 +349,9 @@ export class JobStore {
                 .all(...states, limit);
             return rows.map(toRecord);
         }
+        const where = filter.includeArchived ? "" : "WHERE archived_at IS NULL ";
         return this.db
-            .query<JobRow>(`SELECT * FROM jobs WHERE 1 = 1${archivedClause} ORDER BY created_at DESC LIMIT ?`)
+            .query<JobRow>(`SELECT * FROM jobs ${where}ORDER BY created_at DESC LIMIT ?`)
             .all(limit)
             .map(toRecord);
     }
@@ -334,12 +363,12 @@ export class JobStore {
      * blockedWorkspaces 里的目录一律跳过（同一 workspace 串行，避免 git 互相踩）。
      */
     claimNext(owner: string, leaseMs: number, blockedWorkspaces: ReadonlySet<string>): JobRecord | undefined {
-        const claim = this.db.transaction((): string | undefined => {
+        const claim = this.db.transaction((): { job: JobRecord; event: JobEvent } | undefined => {
             const rows = this.db
                 .query<JobRow>(
                     `SELECT * FROM jobs WHERE state = 'queued'
-                     AND COALESCE(json_extract(input, '$.autoStart'), 1) = 1
-                     AND json_extract(input, '$.archivedAt') IS NULL
+                     AND auto_start = 1
+                     AND archived_at IS NULL
                      ORDER BY priority DESC, created_at ASC LIMIT ?`,
                 )
                 .all(CLAIM_SCAN_LIMIT);
@@ -354,15 +383,16 @@ export class JobStore {
                 [owner, this.isoNow(new Date(this.now().getTime() + leaseMs)), this.isoNow(), candidate.id],
             );
             // changes=0：这一瞬间被别的 worker 抢走，本轮放弃
-            return updated.changes === 1 ? candidate.id : undefined;
+            if (updated.changes !== 1) return undefined;
+            const job = this.getOrThrow(candidate.id);
+            const event = this.insertEvent(candidate.id, "job_attempt", { attempt: job.attempts, leaseOwner: owner });
+            return { job, event };
         });
 
-        const id = claim();
-        if (!id) return undefined;
-
-        const job = this.getOrThrow(id);
-        this.appendEvent(id, "job_attempt", { attempt: job.attempts, leaseOwner: owner });
-        return job;
+        const claimed = claim();
+        if (!claimed) return undefined;
+        this.emitEvent(claimed.event);
+        return claimed.job;
     }
 
     /** 续租；租约已被别人接手时返回 false，调用方应停止该 turn。 */
@@ -405,30 +435,35 @@ export class JobStore {
         to: JobState,
         patch: { error?: string; sessionId?: string } = {},
     ): JobRecord {
-        const current = this.getOrThrow(id);
-        if (!canTransition(current.state, to)) throw new JobInvalidTransitionError(id, current.state, to);
+        const run = this.db.transaction(() => {
+            const current = this.getOrThrow(id);
+            if (!canTransition(current.state, to)) throw new JobInvalidTransitionError(id, current.state, to);
 
-        const terminal = isTerminalState(to);
-        this.db.run(
-            `UPDATE jobs SET state = ?, error = COALESCE(?, error),
-                             session_id = COALESCE(?, session_id), finished_at = ?,
-                             lease_owner = NULL, lease_until = NULL
-             WHERE id = ?`,
-            [
+            const terminal = isTerminalState(to);
+            this.db.run(
+                `UPDATE jobs SET state = ?, error = COALESCE(?, error),
+                                 session_id = COALESCE(?, session_id), finished_at = ?,
+                                 lease_owner = NULL, lease_until = NULL
+                 WHERE id = ?`,
+                [
+                    to,
+                    patch.error ?? null,
+                    patch.sessionId ?? null,
+                    terminal ? this.isoNow() : null,
+                    id,
+                ],
+            );
+
+            const event = this.insertEvent(id, "job_state", {
+                from: current.state,
                 to,
-                patch.error ?? null,
-                patch.sessionId ?? null,
-                terminal ? this.isoNow() : null,
-                id,
-            ],
-        );
-
-        this.appendEvent(id, "job_state", {
-            from: current.state,
-            to,
-            ...(patch.error ? { error: patch.error } : {}),
+                ...(patch.error ? { error: patch.error } : {}),
+            });
+            return { job: this.getOrThrow(id), event };
         });
-        return this.getOrThrow(id);
+        const { job, event } = run();
+        this.emitEvent(event);
+        return job;
     }
 
     /** 绑定会话 id（首次执行时创建会话）。 */
@@ -441,21 +476,30 @@ export class JobStore {
 
     /**
      * 合并更新任务输入（标题/描述/标签/截止/meta/超时/MCP 白名单…）。
-     * input 是事实源，priority 另存一列用于排队排序，必须一起写。
+     * input 是事实源，priority / workspace / archived_at / auto_start 另存索引列，必须一起写。
      */
     updateInput(id: string, patch: Partial<JobInput>): JobRecord {
-        const job = this.getOrThrow(id);
-        const input = { ...job.input, ...patch };
-        // workspace 是独立列：调度器按它做「同目录串行」，改了输入必须同步，否则
-        // 会话会建在新目录、串行判断还停在旧目录
-        this.db.run("UPDATE jobs SET input = ?, priority = ?, workspace = ? WHERE id = ?", [
-            JSON.stringify(input),
-            input.priority ?? 0,
-            input.workspace,
-            id,
-        ]);
-        this.appendEvent(id, "job_updated", { fields: Object.keys(patch) });
-        return this.getOrThrow(id);
+        const run = this.db.transaction(() => {
+            const job = this.getOrThrow(id);
+            const input = { ...job.input, ...patch };
+            // workspace / archived_at / auto_start 是独立索引列：改了输入必须同步
+            this.db.run(
+                "UPDATE jobs SET input = ?, priority = ?, workspace = ?, archived_at = ?, auto_start = ? WHERE id = ?",
+                [
+                    JSON.stringify(input),
+                    input.priority ?? 0,
+                    input.workspace,
+                    input.archivedAt ?? null,
+                    input.autoStart === false ? 0 : 1,
+                    id,
+                ],
+            );
+            const event = this.insertEvent(id, "job_updated", { fields: Object.keys(patch) });
+            return { job: this.getOrThrow(id), event };
+        });
+        const { job, event } = run();
+        this.emitEvent(event);
+        return job;
     }
 
     /** 归档：从看板隐藏，状态与历史都保留；运行中不允许（先取消）。 */
@@ -495,12 +539,15 @@ export class JobStore {
     /** 记录一次执行会话（每次 attempt 一条，人工新建为 branch）。 */
     addSession(jobId: string, sessionId: string, purpose: JobSessionRecord["purpose"], attempt: number): JobSessionRecord {
         const createdAt = this.isoNow();
-        this.db.run(
-            `INSERT OR REPLACE INTO job_sessions (job_id, session_id, purpose, attempt, created_at)
-             VALUES (?, ?, ?, ?, ?)`,
-            [jobId, sessionId, purpose, attempt, createdAt],
-        );
-        this.appendEvent(jobId, "session_added", { sessionId, purpose, attempt });
+        const event = this.db.transaction(() => {
+            this.db.run(
+                `INSERT OR REPLACE INTO job_sessions (job_id, session_id, purpose, attempt, created_at)
+                 VALUES (?, ?, ?, ?, ?)`,
+                [jobId, sessionId, purpose, attempt, createdAt],
+            );
+            return this.insertEvent(jobId, "session_added", { sessionId, purpose, attempt });
+        })();
+        this.emitEvent(event);
         return { jobId, sessionId, purpose, attempt, createdAt };
     }
 
@@ -522,12 +569,15 @@ export class JobStore {
     }): JobComment {
         const id = createUlid();
         const createdAt = this.isoNow();
-        this.db.run(
-            `INSERT INTO job_comments (id, job_id, session_id, author, author_name, body, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            [id, input.jobId, input.sessionId ?? null, input.author, input.authorName ?? null, input.body, createdAt],
-        );
-        this.appendEvent(input.jobId, "comment_added", { commentId: id, author: input.author });
+        const event = this.db.transaction(() => {
+            this.db.run(
+                `INSERT INTO job_comments (id, job_id, session_id, author, author_name, body, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                [id, input.jobId, input.sessionId ?? null, input.author, input.authorName ?? null, input.body, createdAt],
+            );
+            return this.insertEvent(input.jobId, "comment_added", { commentId: id, author: input.author });
+        })();
+        this.emitEvent(event);
         return {
             id,
             jobId: input.jobId,
@@ -549,28 +599,37 @@ export class JobStore {
 
     /** 改评论正文：软删除的不允许再改。 */
     updateComment(jobId: string, commentId: string, body: string): JobComment {
-        const row = this.db
-            .query<CommentRow>("SELECT * FROM job_comments WHERE id = ? AND job_id = ?")
-            .get(commentId, jobId);
-        if (!row) throw new CommentNotFoundError(commentId);
-        if (row.deleted_at) throw new Error("评论已删除，不能编辑");
+        const { comment, event } = this.db.transaction(() => {
+            const row = this.db
+                .query<CommentRow>("SELECT * FROM job_comments WHERE id = ? AND job_id = ?")
+                .get(commentId, jobId);
+            if (!row) throw new CommentNotFoundError(commentId);
+            if (row.deleted_at) throw new Error("评论已删除，不能编辑");
 
-        this.db.run("UPDATE job_comments SET body = ?, edited_at = ? WHERE id = ?", [body, this.isoNow(), commentId]);
-        this.appendEvent(jobId, "comment_updated", { commentId });
-        return toComment({ ...row, body, edited_at: this.isoNow() });
+            const editedAt = this.isoNow();
+            this.db.run("UPDATE job_comments SET body = ?, edited_at = ? WHERE id = ?", [body, editedAt, commentId]);
+            const ev = this.insertEvent(jobId, "comment_updated", { commentId });
+            return { comment: toComment({ ...row, body, edited_at: editedAt }), event: ev };
+        })();
+        this.emitEvent(event);
+        return comment;
     }
 
     /** 软删除：保留历史，列表默认不返回。 */
     deleteComment(jobId: string, commentId: string): JobComment {
-        const row = this.db
-            .query<CommentRow>("SELECT * FROM job_comments WHERE id = ? AND job_id = ?")
-            .get(commentId, jobId);
-        if (!row) throw new CommentNotFoundError(commentId);
+        const { comment, event } = this.db.transaction(() => {
+            const row = this.db
+                .query<CommentRow>("SELECT * FROM job_comments WHERE id = ? AND job_id = ?")
+                .get(commentId, jobId);
+            if (!row) throw new CommentNotFoundError(commentId);
 
-        const deletedAt = this.isoNow();
-        this.db.run("UPDATE job_comments SET deleted_at = ? WHERE id = ?", [deletedAt, commentId]);
-        this.appendEvent(jobId, "comment_deleted", { commentId });
-        return toComment({ ...row, deleted_at: deletedAt });
+            const deletedAt = this.isoNow();
+            this.db.run("UPDATE job_comments SET deleted_at = ? WHERE id = ?", [deletedAt, commentId]);
+            const ev = this.insertEvent(jobId, "comment_deleted", { commentId });
+            return { comment: toComment({ ...row, deleted_at: deletedAt }), event: ev };
+        })();
+        this.emitEvent(event);
+        return comment;
     }
 
     // ---------- 事件流 ----------
@@ -581,19 +640,22 @@ export class JobStore {
         return row?.seq ?? 0;
     }
 
-    appendEvent(jobId: string, type: JobEventType, payload: Record<string, unknown>): JobEvent {
+    private insertEvent(jobId: string, type: JobEventType, payload: Record<string, unknown>): JobEvent {
         const ts = this.isoNow();
         const result = this.db.run(
             "INSERT INTO job_events (job_id, type, ts, payload) VALUES (?, ?, ?, ?)",
             [jobId, type, ts, JSON.stringify(payload)],
         );
-        const event: JobEvent = {
+        return {
             jobId,
             seq: Number(result.lastInsertRowid),
             type,
             ts,
             payload,
         };
+    }
+
+    private emitEvent(event: JobEvent): void {
         for (const listener of this.listeners) {
             try {
                 listener(event);
@@ -601,6 +663,11 @@ export class JobStore {
                 console.error("[jobs] 事件监听器异常:", error);
             }
         }
+    }
+
+    appendEvent(jobId: string, type: JobEventType, payload: Record<string, unknown>): JobEvent {
+        const event = this.insertEvent(jobId, type, payload);
+        this.emitEvent(event);
         return event;
     }
 
