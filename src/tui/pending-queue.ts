@@ -97,12 +97,17 @@ export class PendingQueue {
 
     /** 删除指定下标；越界返回 false。索引收敛到剩余范围。 */
     removeAt(sessionId: string | null, index: number): boolean {
+        return this.takeAt(sessionId, index) !== undefined;
+    }
+
+    /** 取出并移除指定下标的待发消息（供 ⌥E 退回输入框编辑）；越界返回 undefined。 */
+    takeAt(sessionId: string | null, index: number): PendingMessage | undefined {
         const state = this.stateOf(sessionId);
-        if (index < 0 || index >= state.messages.length) return false;
-        state.messages.splice(index, 1);
+        if (index < 0 || index >= state.messages.length) return undefined;
+        const [taken] = state.messages.splice(index, 1);
         if (state.messages.length === 0) state.index = 0;
         else if (state.index >= state.messages.length) state.index = state.messages.length - 1;
-        return true;
+        return taken;
     }
 
     /** 按对象身份移除已提交的 steering 消息。 */

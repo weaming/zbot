@@ -56,6 +56,7 @@ function setup(overrides: Partial<GlobalKeyHost> = {}): Setup {
         setPendingIndex: (index) => calls.push(`setPendingIndex:${index}`),
         renderPending: () => calls.push("renderPending"),
         deletePending: (index) => calls.push(`deletePending:${index}`),
+        editPending: (index) => calls.push(`editPending:${index}`),
         isDetailed: () => false,
         scrollPage: (direction) => calls.push(`scrollPage:${direction}`),
         toggleDiffDetail: () => calls.push("toggleDiffDetail"),

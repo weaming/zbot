@@ -56,6 +56,7 @@ export interface GlobalKeyHost {
     pendingIndex(): number;
     setPendingIndex(index: number): void;
     renderPending(): void;
+    editPending(index: number): void;
     deletePending(index: number): void;
     isDetailed(): boolean;
     /** 展开模式下翻页（direction: -1 上翻 / 1 下翻）。 */
@@ -141,7 +142,7 @@ export function bindGlobalKeys(tui: TuiAltScreen, host: GlobalKeyHost): void {
         // ⌃B：优先把运行中的 shell 放入后台，其次把会话间等待放入后台；没有工作就交回输入框
         if (matchesKey(data, Key.ctrl("b")) && host.detachCurrentWork()) return { consume: true };
 
-        // pending 队列导航：输入框为空且队列非空时拦截 ↑/↓/Backspace。
+        // pending 队列导航：输入框为空且队列非空时拦截 ⌥↑/⌥↓/⌥E/⌥Backspace。
         if (host.editorText() === "" && host.pendingCount() > 0) {
             const count = host.pendingCount();
             if (matchesKey(data, Key.alt("up"))) {
@@ -152,6 +153,10 @@ export function bindGlobalKeys(tui: TuiAltScreen, host: GlobalKeyHost): void {
             if (matchesKey(data, Key.alt("down"))) {
                 host.setPendingIndex((host.pendingIndex() + 1) % count);
                 host.renderPending();
+                return { consume: true };
+            }
+            if (matchesKey(data, Key.alt("e"))) {
+                host.editPending(host.pendingIndex());
                 return { consume: true };
             }
             if (matchesKey(data, Key.alt("backspace"))) {

@@ -118,6 +118,7 @@ import {
 } from "./render/messages.js";
 import type { ImageAssetRef, UserMessageInput } from "../types/image.js";
 import { backgroundTaskManager, type BackgroundTaskSummary } from "../tools/background-tasks.js";
+import { getGitStatusCached } from "../utils/git-status.js";
 
 /** ⌃T 改动详情：初始展开的 turn 数，也是向上滚动时每批加载的 turn 数。 */
 const DIFF_TURN_BATCH = 2;
@@ -761,7 +762,7 @@ export class ChatApp {
         }
         const views = this.pendingRowViews();
         const width = process.stdout.columns > 0 ? process.stdout.columns : 80;
-        const header = `⏵ ${total} pending (${this.pending.index(sessionId) + 1}/${total})  ·  ⌥↑/⌥↓ 选择  ⌥⌫ 删除`;
+        const header = `⏵ ${total} pending (${this.pending.index(sessionId) + 1}/${total})  ·  ⌥↑/⌥↓ 选择  ⌥E 编辑  ⌥⌫ 删除`;
         this.pendingList.addChild(new Text(theme.dim(truncateToWidth(header, width, "…")), 0, 0));
         for (const view of views) {
             const status = view.status ? {
@@ -816,6 +817,19 @@ export class ChatApp {
         if (!this.pending.removeAt(sessionId, index)) return false;
         if (!sessionId || sessionId === this.store.currentSessionId) {
             this.renderPending();
+        }
+        return true;
+    }
+    /** ⌥E：将选中的 pending 消息弹回输入框编辑（支持附带图片恢复）。 */
+    editPending(index: number, sessionId: string | null = this.store.currentSessionId): boolean {
+        const taken = this.pending.takeAt(sessionId, index);
+        if (!taken) return false;
+        const { text, images } = this.toPendingMessage(taken);
+        if (!sessionId || sessionId === this.store.currentSessionId) {
+            this.editor.setImageAttachments(images);
+            this.editor.setText(text);
+            this.renderPending();
+            this.restoreFocus();
         }
         return true;
     }
@@ -1005,6 +1019,7 @@ export class ChatApp {
             setPendingIndex: (index) => { this.pending.setIndex(this.store.currentSessionId, index); },
             renderPending: () => this.renderPending(),
             deletePending: (index) => { this.deletePending(index); },
+            editPending: (index) => { this.editPending(index); },
             isDetailed: () => this.detailed,
             scrollPage: (direction) => {
                 const page = Math.max(1, this.scrollView.viewportHeight - 1);
@@ -2475,6 +2490,11 @@ export class ChatApp {
         this.todoBar.setTodos(todos);
         this.layout.setMinSize(this.todoBar, this.todoBar.lineCount());
 
+        const cwd = this.currentCwd();
+        const git = getGitStatusCached(cwd, () => {
+            if (this.isLive()) this.renderStatusBar();
+        });
+
         this.statusBar.setInput({
             modelName,
             protocolLabel: protocolName,
@@ -2496,7 +2516,9 @@ export class ChatApp {
             cacheMissTokens: this.store.cacheMissTokens,
             costYuan: this.store.costYuan,
             lastRate: this.store.lastRate,
-            cwd: this.currentCwd(),
+            cwd,
+            gitBranch: git.branch,
+            gitDirty: git.dirty,
             home: process.env.HOME,
             isDeepSeekPriced,
             deepSeek: isDeepSeekPriced ? deepSeekPhaseInfo() : undefined,
@@ -2717,6 +2739,15 @@ export class ChatApp {
         // 群消息可插入到任意位置：按消息顺序重建子节点，避免新消息只能追加到末尾
         for (const id of [...this.messageComponents.keys()]) {
             if (!seen.has(id)) this.messageComponents.delete(id);
+        }
+        if (ordered.length === 0 && this.store.currentSessionId !== null) {
+            const welcome = [
+                "",
+                theme.dim("直接输入开始对话 · /help 查看命令 · ⌃/ 快捷键"),
+                theme.faint("常用：/model 切模型 · /copy 复制回复 · /compact 压缩上下文"),
+                theme.faint("控制：⌘P 切换会话 · ⌃O 展开工具 · ⌃B 放后台 · Esc 中止"),
+            ].join("\n");
+            ordered.push(new Text(welcome, 1, 0));
         }
         this.messagesContainer.children = ordered;
         this.tui.requestRender();

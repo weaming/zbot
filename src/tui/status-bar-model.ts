@@ -69,6 +69,10 @@ export interface StatusBarInput {
     lastRate?: RequestRate;
     cwd: string;
     home?: string;
+    /** 当前工作目录所在 Git 分支名；非 Git 目录时省略。 */
+    gitBranch?: string;
+    /** 当前 Git 工作区是否有未提交变更。 */
+    gitDirty?: boolean;
     /** 是否按 DeepSeek 官方价格表计费（官方端点或开启 runtime.deepseekCostStat）。 */
     isDeepSeekPriced: boolean;
     deepSeek?: { phase: "peak" | "offpeak"; switchInMs: number };
@@ -80,7 +84,26 @@ export interface StatusBarModel {
     line2: { left: string; right: string };
 }
 
-/** 运行阶段提示：`⠋ 思考中... (1.2s)`，工具执行超 3s 时附带工具耗时。 */
+/** 判断工具名是否属于可按 ⌃B 转入后台的 shell 工具。 */
+function isBackgroundableShellTool(toolName?: string): boolean {
+    return toolName === "bash" || Boolean(toolName?.endsWith("__bash"));
+}
+
+/** 上下文占用分级着色：>=85% 红色告警，>=70% 黄色提醒，其余维持中性灰。 */
+function styleContextUsage(text: string, ratio: number, contextSource?: "provider" | "local"): string {
+    if (ratio >= 0.85) return theme.statusBad(text);
+    if (ratio >= 0.70) return theme.statusWarn(text);
+    return contextSource === "local" ? theme.faint(text) : theme.dim(text);
+}
+
+/** 格式化 Git 分支与脏标记后缀：` (main*)`。 */
+function formatGitTag(branch?: string, dirty?: boolean): string {
+    if (!branch) return "";
+    const dirtyMark = dirty ? theme.statusWarn("*") : "";
+    return `${theme.dim(` (${branch}`)}${dirtyMark}${theme.dim(")")}`;
+}
+
+/** 运行阶段提示：`⠋ 思考中... (1.2s)`，shell 工具执行超 3s 时附带耗时与 `⌃B 放后台` 提示。 */
 function buildPhaseHint(phase: StatusPhase | undefined, spinnerIndex: number, now: number): string {
     if (!phase) return "";
 
@@ -98,13 +121,17 @@ function buildPhaseHint(phase: StatusPhase | undefined, spinnerIndex: number, no
     }
 
     let timingText = elapsed;
+    let bgHint = "";
     if (phase.phase === "tool" && phase.toolStartTime) {
         const toolElapsedMs = now - phase.toolStartTime;
         if (toolElapsedMs >= 3000) {
             timingText = `${formatElapsedDuration(toolElapsedMs)} | ${elapsed}`;
+            if (isBackgroundableShellTool(phase.toolName)) {
+                bgHint = theme.dim(" · ⌃B 放后台");
+            }
         }
     }
-    return theme.commandText(`${spinnerChar} ${phaseText} (${timingText})`);
+    return `${theme.commandText(`${spinnerChar} ${phaseText} (${timingText})`)}${bgHint}`;
 }
 
 /** 速率标签：`⚡45T/s (🤔35 ✏️10)`，整个会话的累计平均；括号内为阶段速率，缺对应阶段时省略。 */
@@ -122,12 +149,13 @@ function buildTokenStats(input: StatusBarInput): string {
     const parts: string[] = [];
     const { contextTokens, contextWindow, contextSource } = input;
 
-    // 上下文占用单独着色：来源为本地估算时更淡，避免把估算值当成上游实测
+    // 上下文占用按阈值分级着色：>=70% 黄，>=85% 红；低占用时本地估算更淡
     let contextPart = "";
     if (contextTokens > 0 && contextWindow > 0) {
-        const ctxRate = `${((contextTokens / contextWindow) * 100).toFixed(1)}%`;
+        const ratio = contextTokens / contextWindow;
+        const ctxRate = `${(ratio * 100).toFixed(1)}%`;
         const text = `${formatCompactTokens(contextTokens)}/${formatCompactTokens(contextWindow)}(${ctxRate})`;
-        contextPart = contextSource === "local" ? theme.faint(text) : theme.dim(text);
+        contextPart = styleContextUsage(text, ratio, contextSource);
     }
     if (input.totalTokens > 0) {
         parts.push(`Σ${formatCompactTokens(input.totalTokens)}`);
@@ -176,10 +204,10 @@ export function buildStatusBarModel(input: StatusBarInput): StatusBarModel {
 
     const statsLeft = [tokens ? ` ${tokens}` : "", costPart, countdownPart].join("");
 
-    // 第 1 行右侧：阶段提示 + 当前目录（home 缩写 ~）
+    // 第 1 行右侧：阶段提示 + 当前目录（home 缩写 ~）+ Git 分支/脏标记
     const cwdTag = theme.dim(
         input.home && input.cwd.startsWith(input.home) ? `~${input.cwd.slice(input.home.length)}` : input.cwd,
-    );
+    ) + formatGitTag(input.gitBranch, input.gitDirty);
     // 有会话挂着未作答的提问时置前提示：提问浮层不一定在当前会话上，只有 tab 标记容易漏看
     const questionTag = input.awaitingAnswer
         ? theme.statusWarn(`❓${input.awaitingAnswer} 待作答`)
@@ -395,9 +423,10 @@ function buildNarrowStatsLine(input: StatusBarInput, safeWidth: number): string 
 
     const blocks: string[] = [];
     if (input.contextTokens > 0 && input.contextWindow > 0) {
-        const ctxRate = `${((input.contextTokens / input.contextWindow) * 100).toFixed(1)}%`;
+        const ratio = input.contextTokens / input.contextWindow;
+        const ctxRate = `${(ratio * 100).toFixed(1)}%`;
         const text = `${formatCompactTokens(input.contextTokens)}/${formatCompactTokens(input.contextWindow)}(${ctxRate})`;
-        blocks.push(input.contextSource === "local" ? theme.faint(text) : theme.dim(text));
+        blocks.push(styleContextUsage(text, ratio, input.contextSource));
     }
     if (input.totalTokens > 0) {
         blocks.push(theme.dim(`Σ${formatCompactTokens(input.totalTokens)}`));
@@ -470,15 +499,19 @@ function formatCompactCwd(cwd: string, home: string | undefined, maxWidth: numbe
     return truncatePath(baseName || homeShort, maxWidth);
 }
 
-/** 窄屏底行：左侧精简目录，右侧末 8 位短会话 ID。 */
+/** 窄屏底行：左侧精简目录（放得下时附带 Git 分支/脏标记），右侧末 8 位短会话 ID。 */
 function buildNarrowMetaLine(input: StatusBarInput, safeWidth: number): string {
     const sidePadding = safeWidth >= 4 ? NARROW_SIDE_PADDING : 0;
     const innerWidth = Math.max(1, safeWidth - sidePadding * 2);
 
     const sessionLabel = input.sessionId ? shortSessionId(input.sessionId) : "无会话";
     const sessionTag = theme.dim(sessionLabel);
-    const dirBudget = Math.max(4, innerWidth - visibleWidth(sessionTag) - 1);
-    const cwdTag = theme.dim(formatCompactCwd(input.cwd, input.home, dirBudget));
+    const leftBudget = Math.max(4, innerWidth - visibleWidth(sessionTag) - 1);
+    const gitTag = formatGitTag(input.gitBranch, input.gitDirty);
+    const gitWidth = visibleWidth(gitTag);
+    const showGit = gitWidth > 0 && leftBudget - gitWidth >= 6;
+    const dirBudget = showGit ? leftBudget - gitWidth : leftBudget;
+    const cwdTag = theme.dim(formatCompactCwd(input.cwd, input.home, dirBudget)) + (showGit ? gitTag : "");
 
     return renderNarrowLine(cwdTag, sessionTag, safeWidth);
 }

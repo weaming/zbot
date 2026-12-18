@@ -46,21 +46,21 @@ describe("buildStatusBarModel token 统计", () => {
         expect(model.line2.left).toContain("131.1k/1.31M(10.0%)");
     });
 
-    test("本地估算的上下文值用更淡的颜色，与实测区分", () => {
+    test("本地估算的上下文值在正常阈值内用更淡的颜色，与实测区分", () => {
         const local = buildStatusBarModel(inputOf({
-            contextTokens: 923_149,
+            contextTokens: 123_149,
             contextSource: "local",
             contextWindow: 1_000_000,
         }));
         const provider = buildStatusBarModel(inputOf({
-            contextTokens: 923_149,
+            contextTokens: 123_149,
             contextSource: "provider",
             contextWindow: 1_000_000,
         }));
 
-        expect(local.line2.left).toContain("923.1k/1M(92.3%)");
+        expect(local.line2.left).toContain("123.1k/1M(12.3%)");
         // 本地估算走 faint（灰 + 暗），实测走 dim（仅暗）
-        expect(local.line2.left).toContain("\x1b[90m\x1b[2m923.1k");
-        expect(provider.line2.left).not.toContain("\x1b[90m\x1b[2m923.1k");
+        expect(local.line2.left).toContain("\x1b[90m\x1b[2m123.1k");
+        expect(provider.line2.left).not.toContain("\x1b[90m\x1b[2m123.1k");
     });
 });
