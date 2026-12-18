@@ -110,6 +110,14 @@ function validateTasksArgs(args: string[]): string | undefined {
     return undefined;
 }
 
+function validateCopyArgs(args: string[]): string | undefined {
+    const [target] = args;
+    if (target === undefined) return undefined;
+    if (target.toLowerCase() === "code") return undefined;
+    if (/^[1-9]\d*$/.test(target)) return undefined;
+    return `无效参数：${target}。用法：/copy [code|N]（默认复制上条回复，code/1 复制最后一个代码块，N 复制倒数第 N 个代码块）`;
+}
+
 /** 命令矩阵：参数协议与会话间支持策略的唯一事实源。 */
 export const SLASH_COMMAND_SPECS: SlashCommandSpec[] = [
     { name: "new", description: "新建会话（在本实例创建并认领，返回会话 id）", usage: "/new [标题]", peer: "host", maxArgs: 1, remainder: true },
@@ -126,20 +134,29 @@ export const SLASH_COMMAND_SPECS: SlashCommandSpec[] = [
     },
     {
         name: "tasks",
-        description: "查看或管理后台 shell 任务（list/status/wait/stop）",
+        description: "查看或管理后台 shell 任务（list/status/wait/stop；快捷命令：/ps、/stop）",
         usage: "/tasks [list|status|wait|stop] [task_id] [wait_seconds] [--json]",
         peer: "host",
         json: true,
         maxArgs: 3,
         validate: validateTasksArgs,
     },
-    { name: "ps", description: "列出当前会话正在运行的后台任务", usage: "/ps [--json]", peer: "host", json: true },
+    { name: "ps", description: "快捷方式（同 /tasks list）：列出当前会话运行中的后台任务", usage: "/ps [--json]", peer: "host", json: true },
     {
         name: "stop",
-        description: "终止当前会话运行中的后台任务（可指定 id）",
+        description: "快捷方式（同 /tasks stop）：终止当前会话运行中的后台任务",
         usage: "/stop [task_id|all]",
         peer: "host",
         maxArgs: 1,
+    },
+    {
+        name: "copy",
+        description: "复制上条助手回复（或指定代码块）到系统剪贴板",
+        usage: "/copy [code|N]",
+        peer: "host",
+        archived: true,
+        maxArgs: 1,
+        validate: validateCopyArgs,
     },
     { name: "reload", description: "重新加载配置、技能与 MCP 工具", usage: "/reload", peer: "host" },
     {
@@ -153,7 +170,7 @@ export const SLASH_COMMAND_SPECS: SlashCommandSpec[] = [
     { name: "continue", description: "继续执行未完成的任务（补跑中断的工具或下一次请求）", usage: "/continue", peer: "host" },
     {
         name: "clear",
-        description: "清空当前会话（事件日志截断重建）；远程需带 confirm",
+        description: "清空当前会话（非空会话需再次执行或带 confirm）",
         usage: "/clear [confirm]",
         peer: "host",
         maxArgs: 1,
@@ -162,7 +179,7 @@ export const SLASH_COMMAND_SPECS: SlashCommandSpec[] = [
     { name: "unarchive", description: "取消归档当前会话", usage: "/unarchive", peer: "host", archived: true },
     {
         name: "delete",
-        description: "彻底删除当前会话；远程需带 confirm",
+        description: "彻底删除当前会话（非空会话需再次执行或带 confirm）",
         usage: "/delete [confirm]",
         peer: "host",
         archived: true,

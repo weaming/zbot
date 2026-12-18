@@ -24,6 +24,7 @@ import { backgroundTaskManager } from "../tools/background-tasks.js";
 import { formatDisplayPath, resolveExistingDir } from "../tools/cwd-tool.js";
 import type { ChatModelSelection } from "../types/chat-model.js";
 import type { ImageAssetRef } from "../types/image.js";
+import { extractFencedCodeBlocks, writeClipboardText } from "../utils/clipboard.js";
 import { buildHelpText, buildSkillsHelpText } from "./slash-commands.js";
 import type { ChatStore } from "./store.js";
 
@@ -39,7 +40,10 @@ const SESSION_REQUIRED_COMMANDS = new Set([
     "/system",
     "/model",
     "/cwd",
+    "/copy",
 ]);
+
+const DESTRUCTIVE_CONFIRM_WINDOW_MS = 5_000;
 
 export interface SlashCommandHost {
     readonly agent: SessionHost;
@@ -75,6 +79,8 @@ export interface SlashCommandHost {
 }
 
 export class SlashCommandRunner {
+    private pendingConfirm?: { command: "/clear" | "/delete"; sessionId: string; expiresAt: number };
+
     constructor(private readonly host: SlashCommandHost) {}
 
     /**
@@ -132,6 +138,9 @@ export class SlashCommandRunner {
             case "/stop":
                 await this.stopWork(args, sessionId);
                 break;
+            case "/copy":
+                this.copyLastReply(args, sessionId);
+                break;
             case "/reload":
                 await this.host.requestRuntimeReload(sessionId);
                 break;
@@ -139,10 +148,10 @@ export class SlashCommandRunner {
                 this.host.openShortcutPanel();
                 break;
             case "/clear":
-                await this.host.clearCurrentSession();
+                await this.runWithDestructiveConfirm("/clear", args, sessionId!, () => this.host.clearCurrentSession());
                 break;
             case "/delete":
-                await this.host.deleteCurrentSession();
+                await this.runWithDestructiveConfirm("/delete", args, sessionId!, () => this.host.deleteCurrentSession());
                 break;
             case "/close":
                 await this.host.closeCurrentSession();
@@ -372,6 +381,85 @@ export class SlashCommandRunner {
         this.host.activateSessionCwd(resolved.cwd);
         this.host.renderStatusBar();
         this.host.flash(`工作目录已切换：${formatDisplayPath(resolved.cwd)}`);
+    }
+
+    /**
+     * 破坏性命令（/clear、/delete）二次确认：
+     * 空会话或显式带 `confirm` 直接执行；非空会话首次仅提示，5 秒内再执行一次生效。
+     */
+    private async runWithDestructiveConfirm(
+        command: "/clear" | "/delete",
+        args: string[],
+        sessionId: string,
+        run: () => Promise<void>,
+    ): Promise<void> {
+        const explicitConfirm = args[0]?.toLowerCase() === "confirm";
+        const hasMessages = this.host.store.messages.length > 0;
+        const now = Date.now();
+        const confirmedRepeat = this.pendingConfirm?.command === command
+            && this.pendingConfirm.sessionId === sessionId
+            && now <= this.pendingConfirm.expiresAt;
+
+        if (explicitConfirm || !hasMessages || confirmedRepeat) {
+            this.pendingConfirm = undefined;
+            await run();
+            return;
+        }
+
+        this.pendingConfirm = { command, sessionId, expiresAt: now + DESTRUCTIVE_CONFIRM_WINDOW_MS };
+        this.host.flash(`5 秒内再执行一次 ${command} 确认（或输入 ${command} confirm）`);
+    }
+
+    /** /copy [code|N]：复制上条助手回复正文或指定围栏代码块到系统剪贴板。 */
+    private copyLastReply(args: string[], sessionId: string | null): void {
+        if (!sessionId) {
+            this.host.flash("没有打开的会话");
+            return;
+        }
+        const messages = this.host.store.messages;
+        let replyText = "";
+        for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+            const msg = messages[idx];
+            if (msg?.role !== "assistant") continue;
+            const candidate = (msg.text || (msg.timeline ?? [])
+                .filter((item): item is { type: "text"; text: string } => item.type === "text")
+                .map(item => item.text)
+                .join("\n\n")).trim();
+            if (candidate) {
+                replyText = candidate;
+                break;
+            }
+        }
+        if (!replyText) {
+            this.host.flash("当前会话暂无可复制的助手回复");
+            return;
+        }
+
+        const target = args[0]?.trim().toLowerCase();
+        let toCopy = replyText;
+        let label = `上条回复（${replyText.length} 字）`;
+        if (target) {
+            const blocks = extractFencedCodeBlocks(replyText);
+            if (blocks.length === 0) {
+                this.host.flash("上条回复中未找到代码块");
+                return;
+            }
+            const nth = target === "code" ? 1 : Number(target);
+            if (!Number.isInteger(nth) || nth < 1 || nth > blocks.length) {
+                this.host.flash(`上条回复只有 ${blocks.length} 个代码块`);
+                return;
+            }
+            toCopy = blocks[blocks.length - nth]!;
+            const lineCount = toCopy === "" ? 0 : toCopy.split("\n").length;
+            label = blocks.length > 1 ? `代码块 #${blocks.length - nth + 1}（${lineCount} 行）` : `代码块（${lineCount} 行）`;
+        }
+
+        const result = writeClipboardText(toCopy);
+        if (result.ok) {
+            this.host.flash(`📋 已复制${label}`);
+        } else {
+            this.host.flash(`⚠️ 复制失败：${result.error ?? "未知错误"}`);
+        }
     }
 
     /** 列出当前会话运行中的后台 shell 任务。 */
