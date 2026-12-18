@@ -46,6 +46,7 @@ export type UIEvent =
     | { type: "turn_start"; iteration: number }
     | { type: "turn_end"; iteration: number }
     | { type: "progress"; message: string }
+    | { type: "context_compacted"; scope?: "turn" | "session" }
     // 流式增量（来自 OpenAI stream chunk 的 delta）
     | { type: "text_delta"; delta: string }
     | { type: "reasoning_delta"; delta: string }

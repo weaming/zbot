@@ -172,6 +172,7 @@ export async function runSessionTurn(
                 host.updateActiveSeq(sessionId, appended.seq);
                 // 内存侧与重放同口径：摘要取代本回合此前的全部消息，边界之外只剩后续新消息
                 applyCompaction(activeSession, compactedContext);
+                host.notify(requestId, sessionId, { type: "context_compacted", scope: "turn" });
             },
             persistSegmentStart: async payload => {
                 const appended = await host.eventLog.append(sessionId, "turn_segment_start", payload);
@@ -210,6 +211,7 @@ export async function runSessionTurn(
                             usage,
                         });
                         host.updateActiveSeq(sessionId, event.seq);
+                        host.notify(requestId, sessionId, { type: "context_compacted", scope: "session" });
                     },
                 });
                 return result.wasCompacted ? undefined : result.usage;

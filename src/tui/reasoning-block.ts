@@ -32,7 +32,7 @@ class ReasoningMarkdown implements Component {
 }
 
 export class ReasoningBlock implements Component {
-    private readonly header = new Text(theme.reasoning("🧠"), 1, 0);
+    private readonly header = new Text(theme.reasoning("🧠 思考过程"), 1, 0);
     private readonly body: ReasoningMarkdown;
 
     constructor(text: string) {

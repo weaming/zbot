@@ -99,6 +99,13 @@ export function applyAgentEvent(
     switch (event.type) {
         case "progress":
             break;
+        case "context_compacted":
+            insertMessage(
+                state.messages,
+                createMessage(deps.nextMessageId, { role: "system", text: "🗜️ 已压缩上下文" }),
+            );
+            deps.notifyMessages();
+            break;
         case "peer_message":
             insertPeerEntry(state, event.text, {
                 direction: event.direction,

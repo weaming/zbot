@@ -11,7 +11,7 @@ import { theme } from "./theme.js";
 const REASONING_VIEWPORT_LINES = 10;
 
 export class StreamingReasoningBlock implements Component {
-    private readonly header = new Text(theme.reasoning("🧠"), 1, 0);
+    private readonly header = new Text(theme.reasoning("🧠 思考中…"), 1, 0);
     private readonly body = new Text("", 0, 0, theme.reasoning);
     private uiLines: string[] = [];
     private colWidths: number[] = [];

@@ -12,6 +12,7 @@
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import type { Component } from "@earendil-works/pi-tui";
 import { collectCollapsedFileBlocks } from "../app-helpers.js";
+import { DividerLine } from "../divider.js";
 import { PeerMessageView, renderPeerPlain } from "../peer-message.js";
 import { ReasoningBlock } from "../reasoning-block.js";
 import { findLastTextItem } from "../store-message.js";
@@ -33,16 +34,27 @@ import {
 } from "../tool-block-display.js";
 import type { AssistantTimelineItem, UiMessage } from "../store.js";
 
+/** 单条 timeline item 的组件缓存项：流式期间跳过未变化的历史子节点重建。 */
+interface CachedTimelineItem {
+    key: string;
+    text?: string;
+    component: Component | undefined;
+}
+
 /** 单条消息的组件状态：组件树 + 重建所需的缓存。 */
 export interface MessageComponents {
     messageId: number;
     root: Container;
     body?: Text;
+    /** 上下文边界分隔条（压缩、清空会话）：随终端宽度自适应居中渲染。 */
+    divider?: DividerLine;
     /** 群消息专用视图：按折叠态在单行文本与 Markdown 块之间切换。 */
     peerView?: PeerMessageView;
     timeline?: Container;
     /** 流式 reasoning 视口块缓存（按 timeline item 持久，增量追加）。 */
     reasoningBlocks?: Map<AssistantTimelineItem, StreamingReasoningBlock>;
+    /** 按 timeline item 缓存已构建的子组件，避免活跃回合每 16ms 重建全部历史块。 */
+    itemCache?: WeakMap<AssistantTimelineItem, CachedTimelineItem>;
     /** 上次渲染时的内容指纹：用于跳过未变化消息的重建。 */
     renderKey?: string;
 }
@@ -109,9 +121,15 @@ export function messageRenderKey(message: UiMessage, ctx: RenderContext): string
             .join(",");
         // 来源清单只随事件一次性到达，但长度变化要能触发重绘
         const sources = timeline.reduce((count, item) => item.type === "sources" ? count + item.items.length : count, 0);
-        return `${flags}|a|${message.streaming ? 1 : 0}|${timeline.length}|${lastText}|${sources}|${message.text.length}|${message.reasoning?.length ?? 0}|${tools}${waiting}`;
+        return `${flags}|a|${message.streaming ? 1 : 0}|${timeline.length}|${lastText}|${sources}|${message.text?.length ?? 0}|${message.reasoning?.length ?? 0}|${tools}${waiting}`;
     }
-    return `${flags}|${message.role}|${message.text.length}|${message.peer ? 1 : 0}`;
+    return `${flags}|${message.role}|${message.text?.length ?? 0}|${message.peer ? 1 : 0}`;
+}
+
+/** 判定系统消息是否属于上下文边界分界线（压缩、清空会话）。 */
+function isBoundaryDividerMessage(text: string): boolean {
+    const trimmed = text.trim();
+    return trimmed.startsWith("🗜️ 已压缩上下文") || trimmed === "🗑️ 已清空当前会话";
 }
 
 /** 新建一条消息的组件骨架（按 role 分派）。 */
@@ -133,6 +151,17 @@ export function createMessageComponent(message: UiMessage): MessageComponents {
         const peerView = new PeerMessageView({ text: message.text, peer: message.peer });
         root.addChild(peerView);
         result = { ...base, peerView };
+    } else if (isBoundaryDividerMessage(message.text)) {
+        // 上下文边界（压缩/清空）：上下留白 + 全宽居中细线，一眼区分新旧上下文
+        const divider = new DividerLine({
+            label: message.text.trim(),
+            ruleChar: "─",
+            ruleStyle: theme.divider,
+            labelStyle: theme.dividerLabel,
+        });
+        root.addChild(new Spacer(1));
+        root.addChild(divider);
+        result = { ...base, divider };
     } else {
         const body = new Text(renderSystemText(message), 1, 0);
         root.addChild(body);
@@ -163,6 +192,12 @@ export function updateMessageComponent(
         return;
     }
 
+    if (entry.divider) {
+        entry.divider.setLabel(message.text.trim());
+        entry.divider.invalidate();
+        return;
+    }
+
     if (!entry.body) return;
     if (message.role === "user") {
         entry.body.setText(theme.user(`❯ ${message.text}`));
@@ -172,10 +207,23 @@ export function updateMessageComponent(
     entry.body.invalidate();
 }
 
-/** 系统消息的纯文本形态：会话间消息/结果走专用渲染，其余原样。 */
+/**
+ * 系统消息的终端渲染形态：
+ * - 会话间消息/结果走专用渲染
+ * - 错误/告警（⚠️ / ❌）带柔和左侧竖条与告警色，一眼定位问题
+ * - 普通系统提示走柔和灰（保留内嵌链接等 ANSI 样式），与助手正文清晰分层
+ */
 export function renderSystemText(message: UiMessage): string {
     if (message.peer) return renderPeerPlain({ text: message.text, peer: message.peer });
-    return message.text;
+    const trimmed = message.text.trimStart();
+    if (trimmed.startsWith("⚠️") || trimmed.startsWith("❌")) {
+        const bar = theme.statusBad("▎");
+        return message.text
+            .split("\n")
+            .map((line, index) => `${bar} ${index === 0 ? theme.statusBad(line) : theme.toolError(line)}`)
+            .join("\n");
+    }
+    return theme.system(message.text);
 }
 
 /** 按 assistant turn 的时间线渲染思考、正文和工具调用。 */
@@ -196,12 +244,23 @@ function updateAssistantTimeline(entry: MessageComponents, message: UiMessage, c
         children.push(new Text(theme.dim(`${spinnerChar} 等待响应...`), 1, 0));
     }
 
+    const itemCache = entry.itemCache ??= new WeakMap<AssistantTimelineItem, CachedTimelineItem>();
     for (let index = 0; index < timeline.length; index++) {
         const item = timeline[index]!;
         const fileBlocks = !showDetail ? collectCollapsedFileBlocks(timeline, index) : [];
-        const component = fileBlocks.length > 0
-            ? new ToolBlockText(renderCollapsedFileBlocks(fileBlocks, showDiff), 1, true)
-            : renderTimelineItem(item, lastTextItem, hasSteerSegment, showDetail, showDiff, entry, ctx);
+        let component: Component | undefined;
+        if (fileBlocks.length > 0) {
+            const fileKey = `files|${showDiff ? 1 : 0}|${fileBlocks.map(b => `${b.name ?? ""}:${b.args?.length ?? -1}:${b.result?.length ?? -1}:${b.durationMs ?? -1}:${b.isError ? 1 : 0}`).join(",")}`;
+            const cached = itemCache.get(item);
+            if (cached && cached.key === fileKey) {
+                component = cached.component;
+            } else {
+                component = new ToolBlockText(renderCollapsedFileBlocks(fileBlocks, showDiff), 1, true);
+                itemCache.set(item, { key: fileKey, component });
+            }
+        } else {
+            component = renderTimelineItemCached(item, lastTextItem, hasSteerSegment, showDetail, showDiff, entry, ctx, itemCache);
+        }
         if (!component) continue;
         if (children.length > 0) children.push(new Spacer(1));
         children.push(component);
@@ -210,6 +269,61 @@ function updateAssistantTimeline(entry: MessageComponents, message: UiMessage, c
 
     container.children = children;
     container.invalidate();
+}
+
+function renderTimelineItemCached(
+    item: AssistantTimelineItem,
+    lastTextItem: AssistantTimelineItem | undefined,
+    hasSteerSegment: boolean,
+    showDetail: boolean,
+    showDiff: boolean,
+    entry: MessageComponents,
+    ctx: RenderContext,
+    itemCache: WeakMap<AssistantTimelineItem, CachedTimelineItem>,
+): Component | undefined {
+    // 流式 reasoning 视口块自带增量追加与宽高同步，直接走 syncStreamingReasoning
+    if (item.type === "reasoning" && !ctx.detailed) {
+        return showDetail ? syncStreamingReasoning(entry, item, ctx) : undefined;
+    }
+    const { key, text } = timelineItemCacheKey(item, lastTextItem === item, hasSteerSegment, showDetail, showDiff, ctx.detailed);
+    const cached = itemCache.get(item);
+    if (cached && cached.key === key && cached.text === text) {
+        return cached.component;
+    }
+    const component = renderTimelineItem(item, lastTextItem, hasSteerSegment, showDetail, showDiff, entry, ctx);
+    itemCache.set(item, { key, text, component });
+    return component;
+}
+
+function timelineItemCacheKey(
+    item: AssistantTimelineItem,
+    isLastText: boolean,
+    hasSteerSegment: boolean,
+    showDetail: boolean,
+    showDiff: boolean,
+    detailed: boolean,
+): { key: string; text?: string } {
+    switch (item.type) {
+        case "reasoning":
+            return { key: `r|${showDetail ? 1 : 0}|${detailed ? 1 : 0}`, text: item.text };
+        case "user":
+            return { key: "u", text: item.text };
+        case "peer":
+            return { key: `p|${item.peer.direction}|${item.peer.peerId}|${item.peer.peerTitle ?? ""}|${item.peer.ok ?? ""}|${item.peer.lost ? 1 : 0}|${item.peer.late ? 1 : 0}`, text: item.text };
+        case "sources":
+            return { key: `s|${item.items.length}` };
+        case "text":
+            return { key: `t|${showDetail ? 1 : 0}|${isLastText ? 1 : 0}|${hasSteerSegment ? 1 : 0}`, text: item.text };
+        case "steer_status":
+            return { key: `st|${item.phase}` };
+        case "tool": {
+            const b = item.block;
+            return {
+                key: `tl|${showDetail ? 1 : 0}|${showDiff ? 1 : 0}|${b.id}|${b.name ?? ""}|${b.args?.length ?? -1}|${b.expanded ? 1 : 0}|${b.result?.length ?? -1}|${b.durationMs ?? -1}|${b.cancelled ? 1 : 0}|${b.isError ? 1 : 0}`,
+                text: b.result,
+            };
+        }
+    }
 }
 
 function renderTimelineItem(
@@ -250,7 +364,7 @@ function renderTimelineItem(
         if (!item.text) return undefined;
         const isLastText = lastTextItem === item;
         if (!showDetail && !isLastText && !hasSteerSegment) return undefined;
-        return new Markdown(item.text, 1, 0, markdownTheme);
+        return renderAssistantTextItem(item.text);
     }
 
     if (item.type === "steer_status") {
@@ -258,7 +372,12 @@ function renderTimelineItem(
             completed: "↪ 前段回复已完成 · 等待 Steer 续接",
             steered: "↪ 前段回复已切换 · 以上为切换前快照",
         }[item.phase];
-        return new Text(theme.dim(label), 1, 0);
+        return new DividerLine({
+            label,
+            ruleChar: "┄",
+            ruleStyle: theme.divider,
+            labelStyle: theme.dim,
+        });
     }
 
     if (item.type !== "tool") return undefined;
@@ -280,6 +399,32 @@ function renderTimelineItem(
         ? renderExpandedToolBlock(item.block, showDiff)
         : renderCollapsedToolBlock(item.block, showDiff);
     return new ToolBlockText(text, 1, isFileMutation);
+}
+
+const TRAILING_ABORT_RE = /\n\n(（已中止）|（中断）)$/;
+
+/**
+ * 助手正文渲染：把末尾的「（已中止）」/「（中断）」拆出为醒目的告警状态行，
+ * 不改动 store 里的原始文本，同时避免与普通中文括号混在一起。
+ */
+function renderAssistantTextItem(text: string): Component {
+    const trimmed = text.trim();
+    if (trimmed === "（已中止）" || trimmed === "（中断）") {
+        return new Text(theme.statusWarn(`⊘ ${trimmed}`), 1, 0);
+    }
+    const match = TRAILING_ABORT_RE.exec(text);
+    if (match) {
+        const body = text.slice(0, match.index);
+        const label = match[1]!;
+        const root = new Container();
+        if (body.trim()) {
+            root.addChild(new Markdown(body, 1, 0, markdownTheme));
+            root.addChild(new Spacer(1));
+        }
+        root.addChild(new Text(theme.statusWarn(`⊘ ${label}`), 1, 0));
+        return root;
+    }
+    return new Markdown(text, 1, 0, markdownTheme);
 }
 
 /** 会话间发送块：头部摘要 + 正文 + 结果，全部常驻，没有折叠态。 */
