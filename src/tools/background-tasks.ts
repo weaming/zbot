@@ -2,6 +2,7 @@
  * 管理仍在运行的 shell 后台任务，供 bash 工具和 TUI 快捷键共用。
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcess } from "node:child_process";
 import { Duration, Effect, Fiber } from "effect";
 import { abortError, interruptOnAbort, runPromiseOrAbort, sleepUnref, whenAborted } from "../utils/effect.js";
@@ -10,6 +11,46 @@ const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 const MAX_OUTPUT_PREVIEW_CHARS = 8_000;
 const TASK_RETENTION_MS = 10 * 60 * 1_000;
 const MAX_BACKGROUND_TIMEOUT_SECONDS = 2 * 60 * 60;
+const LIVE_TAIL_BUFFER_CHARS = 4_096;
+const LIVE_OUTPUT_THROTTLE_MS = 150;
+const LIVE_OUTPUT_MAX_LINES = 4;
+const LIVE_OUTPUT_MAX_LINE_CHARS = 160;
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
+
+type ToolOutputListener = (preview: string) => void;
+const toolOutputStorage = new AsyncLocalStorage<ToolOutputListener>();
+
+/** 在当前异步上下文绑定实时工具输出监听（支持并行工具调用隔离）。 */
+export function runWithToolOutputListener<T>(listener: ToolOutputListener, fn: () => Promise<T>): Promise<T> {
+    return toolOutputStorage.run(listener, fn);
+}
+
+/** 读取当前异步上下文的实时输出监听。 */
+export function getToolOutputListener(): ToolOutputListener | undefined {
+    return toolOutputStorage.getStore();
+}
+
+/** 将原始 stdout/stderr 尾部整理成紧凑的多行预览（去 ANSI、折叠 \r、保留末 N 行）。 */
+export function formatLiveTailPreview(
+    raw: string,
+    maxLines: number = LIVE_OUTPUT_MAX_LINES,
+    maxLineChars: number = LIVE_OUTPUT_MAX_LINE_CHARS,
+): string {
+    const cleaned = raw.replace(ANSI_ESCAPE_RE, "");
+    const lines = cleaned
+        .split("\n")
+        .map(line => {
+            const crParts = line.split("\r");
+            return (crParts[crParts.length - 1] ?? "").trimEnd();
+        })
+        .filter(line => line.trim().length > 0);
+    if (lines.length === 0) return "";
+    return lines
+        .slice(-maxLines)
+        .map(line => (line.length > maxLineChars ? `${line.slice(0, maxLineChars - 1)}…` : line))
+        .join("\n");
+}
 
 type BackgroundTaskStatus = "running" | "completed" | "failed" | "stopped" | "timed_out";
 
@@ -24,6 +65,8 @@ interface ShellProcessOptions {
     autoBackgroundOnTimeout: boolean;
     backgroundTimeoutSeconds?: number;
     signal?: AbortSignal;
+    /** 前台执行时的实时尾部输出回调（节流后触发，转后台或结束后停止）。 */
+    onOutput?: (preview: string) => void;
 }
 
 interface ShellCompletedResult {
@@ -158,6 +201,37 @@ class BackgroundTaskManager {
         let stdoutBytes = 0;
         let stderrBytes = 0;
         let outputTruncated = false;
+        const outputListener = options.onOutput ?? getToolOutputListener();
+        let liveTail = "";
+        let lastEmittedPreview = "";
+        let liveFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const flushLiveOutput = (): void => {
+            liveFlushTimer = undefined;
+            if (settled || detached || !outputListener) return;
+            const preview = formatLiveTailPreview(liveTail);
+            if (!preview || preview === lastEmittedPreview) return;
+            lastEmittedPreview = preview;
+            try {
+                outputListener(preview);
+            } catch {
+                // 渲染侧监听异常不影响子进程采集
+            }
+        };
+
+        const scheduleLiveOutput = (chunk: Buffer): void => {
+            if (settled || detached || !outputListener) return;
+            const text = chunk.toString("utf8");
+            if (!text) return;
+            liveTail += text;
+            if (liveTail.length > LIVE_TAIL_BUFFER_CHARS) {
+                liveTail = liveTail.slice(-LIVE_TAIL_BUFFER_CHARS);
+            }
+            if (!liveFlushTimer) {
+                liveFlushTimer = setTimeout(flushLiveOutput, LIVE_OUTPUT_THROTTLE_MS);
+                liveFlushTimer.unref?.();
+            }
+        };
 
         const appendOutput = (chunks: Buffer[], chunk: Buffer, currentBytes: number, assign: (value: number) => void): void => {
             if (currentBytes >= MAX_OUTPUT_BYTES) {
@@ -173,6 +247,10 @@ class BackgroundTaskManager {
         const collectOutput = (chunks: Buffer[]): string => Buffer.concat(chunks).toString("utf8");
         const clearForeground = (): void => {
             this.foregroundRuns.delete(foregroundRun);
+            if (liveFlushTimer) {
+                clearTimeout(liveFlushTimer);
+                liveFlushTimer = undefined;
+            }
             stopWatchdog(watchdog);
             watchdog = undefined;
         };
@@ -222,6 +300,7 @@ class BackgroundTaskManager {
                 backgroundTask.outputTruncated ||= outputTruncated;
             } else {
                 appendOutput(stdoutChunks, chunk, stdoutBytes, value => { stdoutBytes = value; });
+                scheduleLiveOutput(chunk);
             }
         });
         child.stderr?.on("data", (chunk: Buffer) => {
@@ -230,6 +309,7 @@ class BackgroundTaskManager {
                 backgroundTask.outputTruncated ||= outputTruncated;
             } else {
                 appendOutput(stderrChunks, chunk, stderrBytes, value => { stderrBytes = value; });
+                scheduleLiveOutput(chunk);
             }
         });
 

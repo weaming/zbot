@@ -117,6 +117,7 @@ export function messageRenderKey(message: UiMessage, ctx: RenderContext): string
                 block.result === undefined ? 0 : block.result.length,
                 block.durationMs ?? -1,
                 block.cancelled ? 1 : 0,
+                block.liveOutput ? `${block.liveOutput.length}:${block.liveOutput.slice(-16)}` : "",
             ].join(":"))
             .join(",");
         // 来源清单只随事件一次性到达，但长度变化要能触发重绘
@@ -319,8 +320,8 @@ function timelineItemCacheKey(
         case "tool": {
             const b = item.block;
             return {
-                key: `tl|${showDetail ? 1 : 0}|${showDiff ? 1 : 0}|${b.id}|${b.name ?? ""}|${b.args?.length ?? -1}|${b.expanded ? 1 : 0}|${b.result?.length ?? -1}|${b.durationMs ?? -1}|${b.cancelled ? 1 : 0}|${b.isError ? 1 : 0}`,
-                text: b.result,
+                key: `tl|${showDetail ? 1 : 0}|${showDiff ? 1 : 0}|${b.id}|${b.name ?? ""}|${b.args?.length ?? -1}|${b.expanded ? 1 : 0}|${b.result?.length ?? -1}|${b.durationMs ?? -1}|${b.cancelled ? 1 : 0}|${b.isError ? 1 : 0}|${b.liveOutput?.length ?? 0}`,
+                text: b.result ?? b.liveOutput,
             };
         }
     }

@@ -58,6 +58,7 @@ export type UIEvent =
     // 执行阶段（对应现有回调语义）
     | { type: "assistant_text_before_tools"; content: string }
     | { type: "tool_start"; toolId: number; callId: string; name: string; args: any; mode: "serial" | "parallel" }
+    | { type: "tool_output_delta"; toolId: number; callId: string; preview: string }
     | { type: "tool_result"; toolId: number; callId: string; name: string; summary: string; isError: boolean; durationMs: number }
     // 收尾
     | { type: "usage"; usage: UsageInfo }

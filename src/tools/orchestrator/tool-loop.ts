@@ -18,6 +18,7 @@ import {
 } from "../tool-interface.js";
 import type { UIEvent } from "../../events/ui-events.js";
 import type { ChatMessage } from "../../types/session.js";
+import { runWithToolOutputListener } from "../background-tasks.js";
 import { planToolExecution, stripToolOrder, type PlannedToolCall } from "./tool-order.js";
 
 function normalizeToolExecutionOutput(output: ToolExecutionResponse): ToolExecutionOutput {
@@ -75,7 +76,10 @@ async function processToolCall(
     if (host.executeTool) {
         try {
             const executionOutput = normalizeToolExecutionOutput(
-                await host.executeTool(toolCall.name, args),
+                await runWithToolOutputListener(
+                    preview => host.emit({ type: "tool_output_delta", toolId, callId: toolCall.id, preview }),
+                    () => host.executeTool!(toolCall.name, args),
+                ),
             );
             toolOutput = executionOutput.content;
             // 工具自报的失败（非零退出码等）与抛异常同等对待：

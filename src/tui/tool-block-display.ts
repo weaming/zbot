@@ -134,7 +134,17 @@ export function renderCollapsedToolBlock(block: CollapsedToolBlock, showDiff = t
     const lines = [theme.tool(`🔧 ${block.name}`) + renderToolBlockStatus([block])];
     const argsText = formatCollapsedToolArgs(block.name, block.args);
     if (argsText) lines.push(theme.toolArgs(argsText));
+    appendLiveOutputPreview(lines, block);
     return lines.join("\n");
+}
+
+/** 运行中且尚无最终结果的工具块：展示紧凑的实时尾部输出预览。 */
+function appendLiveOutputPreview(lines: string[], block: CollapsedToolBlock): void {
+    if (block.result !== undefined || block.cancelled || !block.liveOutput) return;
+    const prefix = theme.faint("  │ ");
+    for (const line of block.liveOutput.split("\n")) {
+        lines.push(`${prefix}${theme.dim(line)}`);
+    }
 }
 
 // ── 会话间发送（session_send） ──────────────────────────────────────────────
@@ -226,6 +236,8 @@ export function renderExpandedToolBlock(block: CollapsedToolBlock, showDiff = tr
     }
     if (block.result !== undefined) {
         lines.push(renderToolBlockResult(block.name, block.result, block.isError, block.args));
+    } else {
+        appendLiveOutputPreview(lines, block);
     }
     return lines.join("\n");
 }

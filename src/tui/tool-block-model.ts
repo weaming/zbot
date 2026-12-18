@@ -13,6 +13,8 @@ export interface CollapsedToolBlock {
     durationMs?: number;
     /** 执行中被中止：状态显示为黄色已取消。 */
     cancelled?: boolean;
+    /** 运行中工具的实时尾部输出预览（结果就绪或中止后清空）。 */
+    liveOutput?: string;
 }
 
 /** 单个文件的变更摘要。 */

@@ -77,6 +77,8 @@ export interface ToolBlock {
     startedAt?: number;
     /** 用户在工具执行期间中止了回合：块没有结果，状态显示为已取消。 */
     cancelled?: boolean;
+    /** 运行中工具的实时尾部输出预览（结果就绪或中止后清空）。 */
+    liveOutput?: string;
     expanded: boolean;
 }
 

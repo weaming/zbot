@@ -202,6 +202,19 @@ export function applyAgentEvent(
             deps.notifyMessages();
             break;
         }
+        case "tool_output_delta": {
+            const assistant = state.activeAssistant;
+            const block = assistant?.toolBlocks?.find(
+                item => (item.callId && item.callId === event.callId)
+                    || (!item.callId && item.requestId === requestId && item.toolId === event.toolId),
+            );
+            if (block && block.result === undefined && !block.cancelled && block.liveOutput !== event.preview) {
+                block.liveOutput = event.preview;
+                if (assistant) touchAssistant(assistant);
+                deps.notifyMessages();
+            }
+            break;
+        }
         case "tool_result": {
             const assistant = state.activeAssistant;
             // 优先按稳定 callId 配对；缺 callId（旧事件）时回退 requestId + toolId。
@@ -214,6 +227,7 @@ export function applyAgentEvent(
                 block.isError = event.isError;
                 block.durationMs = event.durationMs;
                 block.cancelled = false;
+                block.liveOutput = undefined;
             }
             if (assistant) {
                 touchAssistant(assistant);
@@ -261,6 +275,7 @@ export function applyAgentEvent(
                 for (const block of assistant.toolBlocks ?? []) {
                     if (block.result !== undefined || block.cancelled) continue;
                     block.cancelled = true;
+                    block.liveOutput = undefined;
                     if (block.startedAt !== undefined) block.durationMs = Date.now() - block.startedAt;
                 }
                 // 与重放侧同源：按 stopReason 选措辞、按 composeAbortText 拼接，
