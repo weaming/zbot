@@ -16,7 +16,6 @@ import { buildSystemPrompt, closeChatSessionTransport, deleteResponsesBaseline, 
 import {
     createEmptySession,
     deleteReplaySnapshot,
-    eventCwd,
     sessionCreatedPayload,
     SessionReplay,
 } from "../events/session-replay.js";
@@ -31,14 +30,12 @@ import { planResume } from "../services/resume-plan.js";
 import { clearMcpSelection, updateMcpSelection } from "../tools/session-mcp-selection.js";
 import {
     describeClaimFailure,
-    formatInboundPrompt,
     MAX_SPAWNED_SESSIONS,
     SessionControl,
     type ClaimResult,
     type SessionControlHost,
 } from "../control/channel.js";
 import { registerSessionRuntime, type PeerResultRecord } from "../control/runtime.js";
-import type { PeerAcceptOutcome, PeerMessage, PeerResult } from "../control/protocol.js";
 import type { PeerOwnership } from "../control/registry.js";
 import { sortSessions } from "../utils/session-order.js";
 import { createUlid } from "../utils/ulid.js";
@@ -53,13 +50,13 @@ import { MAX_SESSION_TITLE_LENGTH, type Session } from "../types/session.js";
 import type { ChatModelSelection } from "../types/chat-model.js";
 import { aggregateInstanceUsage, SessionDigestReader } from "./summary.js";
 import { compactSessionContext, runSessionTurn, type TurnHost } from "./turn.js";
-import { PeerInbox, type PeerDropReason } from "./peer-inbox.js";
 import {
     executePeerCommand,
     isPeerCommandAllowedOnArchived,
     type PeerCommandHost,
     type PeerDeferredAction,
 } from "./peer-command.js";
+import { PeerTurnCoordinator } from "./peer-coordinator.js";
 import type {
     ActiveSession,
     InstanceNetworkStats,
@@ -76,8 +73,8 @@ import {
     SessionBusyError,
     SessionNotFoundError,
 } from "./session-host-types.js";
-import { toUserContent, type UserMessageInput } from "../types/image.js";
-import { buildReviewPrompt, parseSlashCommand, type SlashCommandParse } from "../commands/slash-command.js";
+import type { UserMessageInput } from "../types/image.js";
+import { buildReviewPrompt, parseSlashCommand } from "../commands/slash-command.js";
 import { backgroundTaskManager } from "../tools/background-tasks.js";
 import { deleteSessionImageAssets } from "../utils/image-assets.js";
 
@@ -90,6 +87,8 @@ const CLOSE_FLUSH_TIMEOUT_MS = 3_000;
 const CANCEL_TURN_TIMEOUT_MS = 30_000;
 /** 回查会话间结果时扫描的日志尾部窗口：结果事件稀疏，多读一点免得漏。 */
 const PEER_RESULT_SCAN_EVENTS = 2_000;
+/** 会话列表摘要读取的并发上限：避免大量会话串行读盘，也避免一次打开过多文件句柄。 */
+const LIST_SESSIONS_CONCURRENCY = 16;
 /** 初始化 TUI 所需的技能和 MCP 连接。 */
 export async function initializeSessionHostRuntime(
     options: { watchSkills?: boolean } = {},
@@ -130,13 +129,8 @@ export class LocalSessionHost implements SessionHost {
     private readonly cancellingSessions = new Set<string>();
     /** 已进入退出流程：不再接受新的驱动回合（结果留在队列里即可）。 */
     private isClosing = false;
-    /**
-     * 入站投递状态机：排队（FIFO/有界）、msgId 幂等、过期与终态结果缓存都在里面。
-     * 这里只按它的决策做副作用（落盘、回传、抢互斥、跑回合）。
-     */
-    private readonly peerInbox = new PeerInbox();
-    /** 本回合已注入、等回合终态统一回传结果的入站消息。 */
-    private readonly injectedInbound = new Map<string, PeerMessage[]>();
+    /** 会话间入站投递与排队执行协调器。 */
+    private readonly peerCoordinator: PeerTurnCoordinator;
     /** 运行时能力注册的注销函数：close() 时按身份注销，避免留下指向已退出宿主的引用。 */
     private readonly unregisterRuntime: () => void;
     private nextRequestId = 1;
@@ -187,6 +181,28 @@ export class LocalSessionHost implements SessionHost {
         options: SessionHostOptions = {},
     ) {
         this.startupCwd = options.startupCwd ?? process.cwd();
+        this.peerCoordinator = new PeerTurnCoordinator({
+            turnHost: this.turnHost,
+            peerCommandHost: this.peerCommandHost,
+            activeSessions: this.activeSessions,
+            runtimeReady: this.runtimeReady,
+            isClosing: () => this.isClosing,
+            getControl: () => this.control,
+            getSessionDelegation: sessionId => this.getSessionDelegation(sessionId),
+            isSessionBusy: sessionId => this.isSessionBusy(sessionId),
+            isSessionArchived: sessionId => this.isSessionArchived(sessionId),
+            beginSessionOperation: sessionId => this.beginSessionOperation(sessionId),
+            endSessionOperation: sessionId => this.endSessionOperation(sessionId),
+            requireActiveSession: sessionId => this.requireActiveSession(sessionId),
+            trackTurn: (sessionId, turn) => this.trackTurn(sessionId, turn),
+            appendPeerMessage: (sessionId, payload) => this.appendPeerMessage(sessionId, payload),
+            appendPeerResult: (sessionId, payload) => this.appendPeerResult(sessionId, payload),
+            allocateRequestId: () => this.nextRequestId++,
+            notify: (requestId, sessionId, event) => this.notify(requestId, sessionId, event),
+            closeSession: sessionId => this.closeSession(sessionId),
+            deleteSession: sessionId => this.deleteSession(sessionId),
+            releaseSession: (sessionId, releaseOptions) => this.releaseSession(sessionId, releaseOptions),
+        });
         const host: SessionControlHost = {
             instanceId: this.instanceId,
             getSessionDelegation: (sessionId) => this.getSessionDelegation(sessionId),
@@ -206,9 +222,9 @@ export class LocalSessionHost implements SessionHost {
                 await this.renameSession(sessionId, title);
                 return title.trim().slice(0, MAX_SESSION_TITLE_LENGTH);
             },
-            accept: (message) => this.acceptPeerMessage(message),
-            cancelQueued: (sessionId, msgId) => this.cancelQueuedPeerMessage(sessionId, msgId),
-            queueState: (sessionId) => this.peerInbox.snapshot(sessionId),
+            accept: (message) => this.peerCoordinator.acceptPeerMessage(message),
+            cancelQueued: (sessionId, msgId) => this.peerCoordinator.cancelQueuedPeerMessage(sessionId, msgId),
+            queueState: (sessionId) => this.peerCoordinator.queueState(sessionId),
             // 观察通道：只读持久化事实（带 seq 的界面视图），不参与投递与归属。
             readSessionEvents: async (sessionId, since, limit) => {
                 const events = await this.eventLog.read(sessionId, since + 1, limit, { persistedOnly: true });
@@ -227,12 +243,12 @@ export class LocalSessionHost implements SessionHost {
                     if (view) listener(view);
                 }),
             onOutbound: (from, message) => {
-                void this.recordPeerMessage(from, message, "out").catch((error) => {
+                void this.peerCoordinator.recordPeerMessage(from, message, "out").catch((error) => {
                     console.error("⚠️ [host] 会话间消息落盘失败:", error);
                 });
             },
             onResult: (requester, message, result, resultOptions) => {
-                void this.recordPeerResult(requester, {
+                void this.peerCoordinator.recordPeerResult(requester, {
                     msgId: message.id,
                     peerId: message.to,
                     ok: result.ok,
@@ -247,7 +263,7 @@ export class LocalSessionHost implements SessionHost {
                     // 结果落盘后再继续一轮，避免新回合的 user 消息插到结果卡之前
                     .finally(() => this.driveQueuedResults(requester));
             },
-            onLost: (requester, msgIds, target) => this.notifyPeerLost(requester, msgIds, target),
+            onLost: (requester, msgIds, target) => this.peerCoordinator.notifyPeerLost(requester, msgIds, target),
             onReleased: (sessionId) => this.unloadSession(sessionId),
         };
         this.control = new SessionControl(host);
@@ -363,8 +379,8 @@ export class LocalSessionHost implements SessionHost {
     }
 
     releaseSession(sessionId: string, options: { cause?: SessionReleaseCause } = {}): void {
-        this.dropAllQueuedPeerMessages(sessionId);
-        this.peerInbox.forgetResults(sessionId);
+        this.peerCoordinator.dropAllQueuedPeerMessages(sessionId);
+        this.peerCoordinator.forgetResults(sessionId);
         this.control.release(sessionId);
         this.unloadSession(sessionId, options.cause ?? "peer");
     }
@@ -402,432 +418,7 @@ export class LocalSessionHost implements SessionHost {
         return this.control.detachWaits(sessionId);
     }
 
-    /**
-     * 受理一条入站消息：先原子占住会话互斥，抢不到时按 queueIfBusy 入队或回 busy。
-     * 排队消息在回合结束后由 drainPeerQueue 依次执行；msgId 幂等，重复投递不会重复执行。
-     */
-    private async acceptPeerMessage(message: PeerMessage): Promise<PeerAcceptOutcome> {
-        const sessionId = message.to;
-        // 子会话只接受直接父会话的投递；远程 socket 来的发送方不可能是它的父会话。
-        const delegation = await this.getSessionDelegation(sessionId);
-        if (delegation && message.from !== delegation.parentSessionId) {
-            return { status: "busy" };
-        }
-        const decision = this.peerInbox.begin(message);
-        if (decision.kind === "queued") return { status: "queued", position: decision.position };
-        if (decision.kind === "accepted") return { status: "accepted" };
-        if (decision.kind === "replay") {
-            // 客户端重试用同一 msgId：把上次结果重推一份，不重复执行
-            try {
-                this.control.completeInbound(sessionId, message, decision.result);
-            } catch (error) {
-                console.error("⚠️ [host] 重推已完成消息结果失败:", error);
-            }
-            return { status: "accepted" };
-        }
 
-        try {
-            this.beginSessionOperation(sessionId);
-        } catch {
-            if (message.queueIfBusy !== true) {
-                this.peerInbox.rollback(message);
-                return { status: "busy" };
-            }
-            return this.enqueuePeerMessage(sessionId, message);
-        }
-
-        try {
-            // 归档会话不写时间线：往 session_archived 之后追加任何事件都会把它悄悄"解除归档"。
-            // 能不能执行由 runPeerTurn 按命令矩阵判定（只读/生命周期命令放行，其余回明确失败）。
-            if (!await this.isSessionArchived(sessionId)) {
-                // 先确保会话已进内存（标题、cwd 与后续回合都依赖它），再落盘时间线
-                await this.requireActiveSession(sessionId);
-                await this.recordPeerMessage(sessionId, message, "in");
-            }
-        } catch (error) {
-            this.peerInbox.rollback(message);
-            this.endSessionOperation(sessionId);
-            throw error;
-        }
-
-        this.trackTurn(sessionId, this.runPeerTurn(sessionId, message));
-        return { status: "accepted" };
-    }
-
-    /** 忙时入队：先同步入队（占住位次），再落盘；落盘失败回滚，避免并发投递互相覆盖。 */
-    private async enqueuePeerMessage(sessionId: string, message: PeerMessage): Promise<PeerAcceptOutcome> {
-        const enqueued = this.peerInbox.enqueue(message, getShanghaiISOString());
-        if (enqueued === "full") return { status: "full" };
-
-        try {
-            await this.requireActiveSession(sessionId);
-            await this.recordPeerMessage(sessionId, message, "in", {
-                queued: true,
-                ...(message.expiresAt ? { expiresAt: message.expiresAt } : {}),
-            });
-        } catch (error) {
-            this.peerInbox.rollback(message);
-            throw error;
-        }
-
-        return { status: "queued", position: enqueued.position };
-    }
-
-    /**
-     * 回合结束后逐条执行队首消息（FIFO、过期即丢弃并回传结果）。
-     *
-     * 回合内已经注入过的消息不在队列里，所以这里只兜底「本回合没轮到注入」的：
-     * 会话一空闲就自动开新一轮，不必等下一次用户输入。
-     */
-    private drainPeerQueue(sessionId: string): void {
-        if (this.isClosing || !this.peerInbox.head(sessionId)) return;
-
-        void (async () => {
-            while (!this.isClosing && !this.isSessionBusy(sessionId)) {
-                const head = this.peerInbox.head(sessionId);
-                if (!head) break;
-                if (this.peerInbox.isExpired(head.message)) {
-                    this.peerInbox.shift(sessionId);
-                    this.settleDroppedMessage(sessionId, head.message, "expired");
-                    continue;
-                }
-
-                try {
-                    this.beginSessionOperation(sessionId);
-                } catch {
-                    // 竞态：又被占用，留在队首等下一轮
-                    break;
-                }
-                // 抢到互斥才算真的开始执行：先出队，再标执行中（幂等状态从 queued 转 accepted）
-                this.peerInbox.shift(sessionId);
-                this.peerInbox.markRunning(head.message);
-                this.trackTurn(sessionId, this.runPeerTurn(sessionId, head.message));
-            }
-        })().catch((error) => {
-            console.error("⚠️ [host] 排队消息执行失败:", error);
-        });
-    }
-
-    /**
-     * 取出排队中的普通文本消息，注入回合内的下一次请求。
-     *
-     * 出队即标执行中；结果在该回合结束时按回合终态统一回传。
-     * 命令类消息不注入（留给 drainPeerQueue），过期消息在这里丢弃并回传失败。
-     */
-    private takeQueuedInboundMessages(sessionId: string): string[] {
-        const prompts: string[] = [];
-        const injected = this.injectedInbound.get(sessionId) ?? [];
-        while (!this.isClosing) {
-            const head = this.peerInbox.head(sessionId);
-            if (!head) break;
-            if (this.peerInbox.isExpired(head.message)) {
-                this.peerInbox.shift(sessionId);
-                this.settleDroppedMessage(sessionId, head.message, "expired");
-                continue;
-            }
-            const parsed = parseSlashCommand(head.message.text);
-            if (parsed.kind === "command" || parsed.kind === "invalid") break;
-
-            this.peerInbox.shift(sessionId);
-            this.peerInbox.markRunning(head.message);
-            injected.push(head.message);
-            prompts.push(formatInboundPrompt(head.message, this.activeSessions.get(head.message.from)?.session.title));
-        }
-        if (injected.length > 0) this.injectedInbound.set(sessionId, injected);
-        return prompts;
-    }
-
-    /**
-     * 回合内每轮请求前的统一注入：本机 pending 在前，排队入站消息在后。
-     * 各入口（TUI / web / jobs）都经由这里，注入逻辑不必各自接线。
-     */
-    private injectConsumePending(
-        sessionId: string,
-        local?: () => Array<string | UserMessageInput> | undefined,
-    ): () => Array<string | UserMessageInput> | undefined {
-        return () => {
-            const injected = this.takeQueuedInboundMessages(sessionId);
-            const own = local?.();
-            if (injected.length === 0) return own;
-            if (!own?.length) return injected;
-            return [...own, ...injected];
-        };
-    }
-
-    /**
-     * 回合终态：本轮注入的入站消息共享本回合最终回复作为结果。
-     * 取消则回传 aborted，避免发送方继续挂着。
-     */
-    private settleInjectedInbound(sessionId: string): void {
-        const injected = this.injectedInbound.get(sessionId);
-        if (!injected?.length) return;
-        this.injectedInbound.delete(sessionId);
-
-        const aborted = this.activeSessions.get(sessionId)?.abortController?.signal.aborted === true;
-        const content = aborted ? "" : this.lastAssistantText(sessionId);
-        for (const message of injected) {
-            this.completePeerTurn(sessionId, message, aborted
-                ? { content: "", stopReason: "aborted", failure: "回合已取消" }
-                : { content, stopReason: "stop" });
-        }
-    }
-
-    /** 本会话内存里最后一条助手正文：注入消息的结果内容。 */
-    private lastAssistantText(sessionId: string): string {
-        const turns = this.activeSessions.get(sessionId)?.session.turns ?? [];
-        for (let turnIndex = turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
-            const messages = turns[turnIndex]?.messages ?? [];
-            for (let index = messages.length - 1; index >= 0; index -= 1) {
-                const message = messages[index];
-                if (message?.role === "assistant" && message.content) return message.content;
-            }
-        }
-        return "";
-    }
-
-    /** 出队丢弃（过期/取消）：结果由状态机生成并入幂等窗口，这里只负责回传。 */
-    private settleDroppedMessage(sessionId: string, message: PeerMessage, reason: PeerDropReason): void {
-        const result = this.peerInbox.drop(message, reason);
-        try {
-            this.control.completeInbound(sessionId, message, result);
-        } catch (error) {
-            console.error("⚠️ [host] 排队消息丢弃结果回传失败:", error);
-        }
-    }
-
-    /** 会话不再可执行时，把队列里的消息统一按 cancelled 收尾（必须在摘 socket 之前调用）。 */
-    private dropAllQueuedPeerMessages(sessionId: string): void {
-        for (const entry of this.peerInbox.takeAll(sessionId)) {
-            this.settleDroppedMessage(sessionId, entry.message, "cancelled");
-        }
-    }
-
-    /** 撤销排队中的消息；已在执行返回 running。 */
-    private cancelQueuedPeerMessage(
-        sessionId: string,
-        msgId: string,
-    ): { ok: true } | { ok: false; reason: "not_found" | "running" } {
-        const cancelled = this.peerInbox.cancel(sessionId, msgId);
-        if (!cancelled.ok) return cancelled;
-        this.settleDroppedMessage(sessionId, cancelled.message, "cancelled");
-        return { ok: true };
-    }
-
-    /** 跑一轮"对方交付的"回合，并把最终输出作为结果回传。 */
-    private async runPeerTurn(sessionId: string, message: PeerMessage): Promise<void> {
-        const peerTitle = this.activeSessions.get(message.from)?.session.title;
-        let prompt = formatInboundPrompt(message, peerTitle);
-        let content = "";
-        let stopReason = "stop";
-        let failure: string | undefined;
-        let deferred: PeerDeferredAction | undefined;
-
-        // 模型回合由 runSessionTurn 自己释放互斥；命令分支与异常路径需要这里兜底
-        let handedOff = false;
-        try {
-            // 未知 /xxx 与前导空格按纯文本交给模型；已识别命令一律执行（参数非法则明确报错）
-            const parsed = parseSlashCommand(message.text);
-            // 归档会话只接受只读/生命周期命令（不要求可写会话视图），其余回明确失败
-            if (await this.isSessionArchived(sessionId)
-                && !(parsed.kind === "command" && isPeerCommandAllowedOnArchived(parsed))) {
-                const target = parsed.kind === "command" || parsed.kind === "invalid" ? parsed.name : "普通消息";
-                this.completePeerTurn(sessionId, message, {
-                    content: "",
-                    stopReason: "archived",
-                    failure: `会话已归档（${sessionId}），先 /unarchive 再执行 ${target}`,
-                });
-                return;
-            }
-            if (parsed.kind === "command" || parsed.kind === "invalid") {
-                if (parsed.kind === "invalid") {
-                    this.completePeerTurn(sessionId, message, {
-                        content: "",
-                        stopReason: "invalid_command",
-                        failure: parsed.message,
-                    });
-                    return;
-                }
-                const command = await this.resolvePeerSlashCommand(sessionId, parsed);
-                if (command.kind === "output") {
-                    this.completePeerTurn(sessionId, message, { content: command.output, stopReason: "command" });
-                    // 生命周期命令要等结果送达再拆链路（见 runDeferredPeerAction）
-                    deferred = command.deferred;
-                    // 命令自己跑过一轮（/continue）时，互斥已由那一轮释放，别再删一次
-                    if (command.ranTurn) handedOff = true;
-                    return;
-                }
-                if (command.kind === "prompt") prompt = command.prompt;
-            }
-
-            const spec: TurnSpec = {
-                turnId: createUlid(),
-                userMessages: [{ text: prompt, trigger: "peer" }],
-                query: prompt,
-                initialRequestKind: "peer_request",
-                // 终态事件带上入站 msgId：`session wait --msg=` 不必靠 seq 猜回合归属
-                peerMsgId: message.id,
-                // 本回合内新排队的入站消息同样注入后续请求
-                consumePendingMessages: this.injectConsumePending(sessionId),
-                onEvent: (event) => {
-                    if (event.type === "message_end") {
-                        content = event.content;
-                        stopReason = event.stopReason;
-                    } else if (event.type === "aborted") {
-                        stopReason = event.stopReason ?? "interrupted";
-                    } else if (event.type === "error") {
-                        failure = event.message;
-                    }
-                },
-            };
-
-            try {
-                await this.runtimeReady;
-                // runtimeReady 之后才交给 runSessionTurn；它内部 finally 负责释放
-                handedOff = true;
-                const outcome = await runSessionTurn(this.turnHost, sessionId, spec, { alreadyReserved: true });
-                if (outcome.aborted && stopReason === "stop") stopReason = "aborted";
-            } catch (error: any) {
-                failure = error?.message ?? String(error);
-                if (stopReason === "stop") stopReason = "error";
-            } finally {
-                this.completePeerTurn(sessionId, message, { content, stopReason, ...(failure ? { failure } : {}) });
-            }
-        } catch (error: any) {
-            // 命令执行/解析抛错：回传错误，绝不让回合悬空（否则会话会永久 busy）
-            this.completePeerTurn(sessionId, message, {
-                content: "",
-                stopReason: "error",
-                failure: error?.message ?? String(error),
-            });
-        } finally {
-            // 只有没交给 runSessionTurn 的路径才释放，避免删掉期间别的入口刚抢到的互斥
-            if (!handedOff) this.endSessionOperation(sessionId);
-            // 结果已经送达且互斥已归还：这时候归档/关闭/删除才不会掐断回传
-            if (deferred) void this.runDeferredPeerAction(sessionId, deferred).catch(() => undefined);
-        }
-    }
-
-    /** 会话间命令的落点：prompt 转模型指令，host 交宿主执行器。 */
-    private async resolvePeerSlashCommand(
-        sessionId: string,
-        parsed: Extract<SlashCommandParse, { kind: "command" }>,
-    ): Promise<
-        { kind: "output"; output: string; deferred?: PeerDeferredAction; ranTurn?: boolean }
-        | { kind: "prompt"; prompt: string }
-    > {
-        if (parsed.spec.peer === "prompt") {
-            return { kind: "prompt", prompt: buildReviewPrompt(parsed.args[0]) };
-        }
-        const result = await executePeerCommand(this.peerCommandHost, sessionId, parsed);
-        return {
-            kind: "output",
-            output: result.output,
-            ...(result.deferred ? { deferred: result.deferred } : {}),
-            ...(result.ranTurn ? { ranTurn: true } : {}),
-        };
-    }
-
-    /**
-     * 结果送达后再执行归档/关闭/删除：它们会拆掉会话视图与 socket，
-     * 先拆就等于把刚写出的结果连同回传链路一起扔掉。
-     */
-    private async runDeferredPeerAction(sessionId: string, action: PeerDeferredAction): Promise<void> {
-        // 会话要走了：排队中的投递先按 cancelled 收尾，调用方拿到终态而不是静静消失
-        this.dropAllQueuedPeerMessages(sessionId);
-        try {
-            if (action === "archive") {
-                await this.closeSession(sessionId);
-                this.releaseSession(sessionId, { cause: "archive" });
-            } else if (action === "delete") {
-                await this.deleteSession(sessionId);
-                this.releaseSession(sessionId, { cause: "delete" });
-            } else {
-                this.releaseSession(sessionId, { cause: "peer" });
-            }
-        } catch (error) {
-            console.error(`⚠️ [host] 会话间 ${action} 收尾失败:`, error);
-            throw error;
-        }
-    }
-
-    /** 落定一条会话间回合结果（命令与模型回合共用）。 */
-    private completePeerTurn(
-        sessionId: string,
-        message: PeerMessage,
-        outcome: { content: string; stopReason: string; failure?: string },
-    ): void {
-        const result: PeerResult = {
-            msgId: message.id,
-            ok: outcome.failure === undefined,
-            // 失败时把原因一并放进 text：结果落盘与 CLI 等待都靠它展示，不能只留在内存
-            text: outcome.content || outcome.failure || "",
-            stopReason: outcome.stopReason,
-            ...(outcome.failure ? { error: outcome.failure } : {}),
-        };
-        // 先记终态再回传：重试同一 msgId 时能重推结果，且不会重复执行
-        this.peerInbox.rememberResult(message, result);
-        try {
-            this.control.completeInbound(sessionId, message, result);
-        } catch (error) {
-            console.error("⚠️ [host] 会话间结果回传失败:", error);
-        }
-    }
-
-    /** 落盘一条会话间消息并推给 UI：时间线在重启后也能还原。 */
-    private async recordPeerMessage(
-        sessionId: string,
-        message: PeerMessage,
-        direction: "in" | "out",
-        options: { queued?: boolean; expiresAt?: string } = {},
-    ): Promise<void> {
-        const peerId = direction === "in" ? message.from : message.to;
-        const peerTitle = this.activeSessions.get(peerId)?.session.title;
-        const payload: AgentEventPayloads["peer_message"] = {
-            msgId: message.id,
-            direction,
-            peerId,
-            ...(peerTitle ? { peerTitle } : {}),
-            text: message.text,
-            ...(message.expectResult ? { expectResult: true } : {}),
-            ...(message.replyTo ? { replyTo: message.replyTo } : {}),
-            ...(options.queued ? { queued: true } : {}),
-            ...(options.expiresAt ? { expiresAt: options.expiresAt } : {}),
-            createdAt: message.createdAt,
-        };
-
-        await this.appendPeerMessage(sessionId, payload);
-        this.notify(this.nextRequestId++, sessionId, { type: "peer_message", ...payload });
-    }
-
-    /** 落盘一条结果并推给 UI：结果也是可复盘的事实，不能只留在内存。 */
-    private async recordPeerResult(requester: string, payload: AgentEventPayloads["peer_result"]): Promise<void> {
-        await this.appendAgentEvent(requester, "peer_result", payload);
-        this.notify(this.nextRequestId++, requester, {
-            type: "peer_result",
-            msgId: payload.msgId,
-            peerId: payload.peerId,
-            ok: payload.ok,
-            ...(payload.lost ? { lost: true } : {}),
-            ...(payload.late ? { late: true } : {}),
-            text: payload.text,
-            ...(payload.stopReason ? { stopReason: payload.stopReason } : {}),
-        });
-    }
-
-    private notifyPeerLost(requester: string, msgIds: string[], target: string): void {
-        for (const msgId of msgIds) {
-            void this.recordPeerResult(requester, {
-                msgId,
-                peerId: target,
-                ok: false,
-                lost: true,
-                text: `等待会话 ${target} 的结果失败：对方未在期限内回传（进程可能已退出）`,
-                createdAt: getShanghaiISOString(),
-            }).catch((error) => {
-                console.error("⚠️ [host] 会话间结果落盘失败:", error);
-            });
-        }
-    }
 
     /** 会话被释放（被其他实例拿走 / 本实例主动关闭）：中止本地残留请求并清出内存，宿主负责同步 UI。 */
     private unloadSession(sessionId: string, cause: SessionReleaseCause = "peer"): void {
@@ -887,14 +478,22 @@ export class LocalSessionHost implements SessionHost {
     }
 
     async listSessions(): Promise<SessionSummary[]> {
-        const ids = this.listSavedSessionIds();
-        for (const sessionId of this.activeSessions.keys()) ids.add(sessionId);
+        const ids = [...new Set([...this.listSavedSessionIds(), ...this.activeSessions.keys()])];
         const sessions: SessionSummary[] = [];
-        for (const sessionId of ids) {
-            const digest = await this.digests.read(sessionId);
-            if (digest) sessions.push(digest.summary);
+        for (let offset = 0; offset < ids.length; offset += LIST_SESSIONS_CONCURRENCY) {
+            const batch = ids.slice(offset, offset + LIST_SESSIONS_CONCURRENCY);
+            const digests = await Promise.all(batch.map(sessionId => this.digests.read(sessionId)));
+            for (const digest of digests) {
+                if (digest) sessions.push(digest.summary);
+            }
         }
         return sortSessions(sessions);
+    }
+
+    /** 单会话摘要：按 id 精确读取，避免列表全扫。 */
+    async getSessionSummary(sessionId: string): Promise<SessionSummary | undefined> {
+        const digest = await this.digests.read(sessionId);
+        return digest?.summary;
     }
 
     /** 磁盘上已落盘的会话 id。 */
@@ -966,16 +565,9 @@ export class LocalSessionHost implements SessionHost {
         const active = this.activeSessions.get(sessionId);
         if (active) return active.session.cwd;
 
-        // 恢复会话：当前目录由 session_created 与后续 session_cwd_changed 决定（判定与重放共用 eventCwd）。
-        // cwd 变更可能落在日志任意位置（改完目录又聊了很久），倒序扫描全量才能取到最后一条；
-        // 恢复会话本来就要读整份日志，这里的重复读取不引入额外量级。
-        const events = await this.eventLog.read(sessionId);
-        for (let index = events.length - 1; index >= 0; index -= 1) {
-            const cwd = eventCwd(events[index]);
-            if (cwd) return cwd;
-        }
-        // 旧事件没有 cwd：回退启动目录，不能继承当前选中会话的目录
-        return getStartupToolCwd();
+        // 走带 seq 缓存的轻量摘要读取（包含 session_created 与 session_cwd_changed），避免全量解析大日志
+        const digest = await this.digests.read(sessionId);
+        return digest?.summary.cwd || getStartupToolCwd();
     }
 
     /**
@@ -1290,8 +882,8 @@ export class LocalSessionHost implements SessionHost {
         let lock: SessionLockHandle | undefined;
         try {
             lock = await acquireSessionLock(sessionId);
-            this.dropAllQueuedPeerMessages(sessionId);
-            this.peerInbox.forgetResults(sessionId);
+            this.peerCoordinator.dropAllQueuedPeerMessages(sessionId);
+            this.peerCoordinator.forgetResults(sessionId);
             if ((await this.eventLog.lastSeq(sessionId, { forceRefresh: true })) > 0) {
                 await this.eventLog.append(sessionId, "session_archived", {});
             }
@@ -1347,11 +939,11 @@ export class LocalSessionHost implements SessionHost {
             // 等待中的会话间结果在前（下一次 HTTP 请求时附加），排队入站消息次之，本轮驱动消息最后
             userMessages: [
                 ...this.pendingPeerUserMessages(sessionId),
-                ...this.takeQueuedInboundMessages(sessionId).map(text => ({ text, trigger: "peer" as const })),
+                ...this.peerCoordinator.takeQueuedInboundMessages(sessionId).map(text => ({ text, trigger: "peer" as const })),
                 current,
             ],
             query: text,
-            consumePendingMessages: this.injectConsumePending(sessionId, options?.consumePendingMessages),
+            consumePendingMessages: this.peerCoordinator.injectConsumePending(sessionId, options?.consumePendingMessages),
         }));
     }
 
@@ -1379,7 +971,7 @@ export class LocalSessionHost implements SessionHost {
             pendingToolCalls: plan.toolCalls,
             skipToolCallIds: new Set(plan.toolCalls.map(call => call.id)),
             initialRequestKind: "turn_resume",
-            consumePendingMessages: this.injectConsumePending(sessionId, options?.consumePendingMessages),
+            consumePendingMessages: this.peerCoordinator.injectConsumePending(sessionId, options?.consumePendingMessages),
         }, options?.alreadyReserved === true));
         return { resumed: true, aborted: result.aborted };
     }
@@ -1423,7 +1015,7 @@ export class LocalSessionHost implements SessionHost {
                 this.onTurnFinished?.(sessionId);
                 this.driveQueuedResults(sessionId);
                 // 取消也是一种回合结束：队首消息要能接着执行
-                this.drainPeerQueue(sessionId);
+                this.peerCoordinator.drainPeerQueue(sessionId);
             }
         }
     }
@@ -1486,7 +1078,7 @@ export class LocalSessionHost implements SessionHost {
             userMessages: results.map(text => ({ text, trigger: "peer" as const })),
             query: results[results.length - 1]!,
             initialRequestKind: "peer_request",
-            consumePendingMessages: this.injectConsumePending(sessionId),
+            consumePendingMessages: this.peerCoordinator.injectConsumePending(sessionId),
         };
         void this.trackTurn(sessionId, this.runtimeReady.then(() => runSessionTurn(this.turnHost, sessionId, spec, { alreadyReserved: true })))
             .catch((error) => {
@@ -1571,7 +1163,7 @@ export class LocalSessionHost implements SessionHost {
             output: result.output,
             stopReason: "command",
             finish: async () => {
-                if (deferred) await this.runDeferredPeerAction(sessionId, deferred);
+                if (deferred) await this.peerCoordinator.runDeferredPeerAction(sessionId, deferred);
             },
         };
     }
@@ -1632,8 +1224,7 @@ export class LocalSessionHost implements SessionHost {
         const { skillRegistry } = await import("../skills/skill-registry.js");
         await skillRegistry.close();
         // 排队消息在宿主退出时按 cancelled 收尾：必须在关 socket 之前回传
-        for (const sessionId of this.peerInbox.sessionIds()) this.dropAllQueuedPeerMessages(sessionId);
-        this.peerInbox.clear();
+        this.peerCoordinator.closeAll();
         // 释放全部 socket 与连接：让等待接管的实例能立刻认领
         this.control.close();
         // 注销本实例的运行时能力：关闭后不该再有工具解析到这个宿主
@@ -1691,7 +1282,7 @@ export class LocalSessionHost implements SessionHost {
             if (turns.size === 0) this.turnsBySession.delete(sessionId);
             // 本会话回合全部收尾：注入过的入站消息按本回合终态回传结果。
             // 取消路径也要回传，否则发送方会一直挂着等结果。
-            if (!this.turnsBySession.has(sessionId)) this.settleInjectedInbound(sessionId);
+            if (!this.turnsBySession.has(sessionId)) this.peerCoordinator.settleInjectedInbound(sessionId);
             // 回合结束后通知宿主：群消息驱动等非用户回合也要放行排队的输入
             if (!this.cancellingSessions.has(sessionId)) {
                 try {
@@ -1702,7 +1293,7 @@ export class LocalSessionHost implements SessionHost {
                 // 回合执行期间到达、当时没能驱动的结果，在这里补一次
                 this.driveQueuedResults(sessionId);
                 // 排队投递：命令类队首在这里继续执行；普通文本等下一次请求前注入
-                this.drainPeerQueue(sessionId);
+                this.peerCoordinator.drainPeerQueue(sessionId);
             }
         }
     }

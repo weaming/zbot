@@ -125,6 +125,8 @@ export interface SessionEventSource {
 /** 会话只读视图：列表、忙闲、归档态，以及会话各项设置的当前值。 */
 export interface SessionQuery {
     listSessions(): Promise<SessionSummary[]>;
+    /** 单会话摘要：按 id 精确读取，避免全量 listSessions 扫描。 */
+    getSessionSummary?(sessionId: string): Promise<SessionSummary | undefined>;
     /** 本进程内存里正在使用的会话 id（清理时必须跳过，避免删掉活跃会话）。 */
     listActiveSessionIds(): string[];
     /** 会话是否已归档（只读尾部事件）。 */

@@ -29,8 +29,6 @@ import type { SessionHost } from "../host/session-host.js";
 import type { SessionReleaseCause } from "../host/session-host-types.js";
 import { openExternalUrl } from "./app-helpers.js";
 import {
-    buildHelpText,
-    buildSkillsHelpText,
     EXIT_CONFIRM_MS,
     SESSION_NEW_URL,
     SESSION_PANEL_URL,
@@ -41,20 +39,10 @@ import {
     wrapAppLink,
 } from "./slash-commands.js";
 import {
-    describeModelView,
     effectiveReasoningEffort,
     preserveEffort,
-    resolveEffort,
-    resolveModelUse,
 } from "../commands/slash-model.js";
-import { buildReviewPrompt, parseSlashCommand } from "../commands/slash-command.js";
 import { MAX_SESSION_TITLE_LENGTH } from "../types/session.js";
-import {
-    formatBackgroundTaskDetails,
-    formatElapsed,
-    MAX_SHOWN_BACKGROUND_TASKS,
-    MAX_TASK_TEXT_COLUMNS,
-} from "../format/task-format.js";
 import { bindGlobalKeys, type GlobalKeyHost } from "./keybindings.js";
 import { protocolStatusLabel } from "../utils/responses-transport.js";
 import { writeCurrentSessionPointer } from "../utils/session-pointer.js";
@@ -97,17 +85,16 @@ import { editorTheme, theme } from "./theme.js";
 import { setLogSession } from "../host/runtime-context.js";
 import { DraftStore, loadRichDrafts, persistRichDrafts } from "./draft-store.js";
 import { isCmdDown, isCmdGateSupported } from "./cmd-modifier.js";
-import { hcReporter } from "./hc-reporter.js";
-import { herdrReporter, normalizeDisplayText, tabSessionToken } from "./herdr-reporter.js";
+import { HerdrBridge } from "./herdr-bridge.js";
+import { SlashCommandRunner } from "./slash-command-runner.js";
 import { programStatus } from "./program-status.js";
 import { notifyTurnResult } from "./notifier.js";
 import {
     getChatApiSettings,
     getChatModelOptions,
     setDefaultChatModelOption,
-    validateChatApiSettings,
 } from "../services/chat-runtime.js";
-import { getTuiConfig, setRuntimeReasoningEffort } from "../config/index.js";
+import { getTuiConfig } from "../config/index.js";
 import type { ChatModelSelection } from "../types/chat-model.js";
 import { readSessionTodos, type TodoItem } from "../tools/todo-tool.js";
 import { deepSeekPhaseInfo, endpointHost, normalizeDeepSeekModel, resolvePricingMode } from "../pricing/deepseek.js";
@@ -121,7 +108,6 @@ import {
 import { registerSessionRuntime } from "../control/runtime.js";
 import { isToolSearchEnabled } from "../tools/orchestrator/turn-request.js";
 import { McpPanel } from "./mcp-panel.js";
-import { formatDisplayPath, resolveExistingDir } from "../tools/cwd-tool.js";
 import {
     createMessageComponent,
     messageRenderKey,
@@ -132,9 +118,6 @@ import {
 } from "./render/messages.js";
 import type { ImageAssetRef, UserMessageInput } from "../types/image.js";
 import { backgroundTaskManager, type BackgroundTaskSummary } from "../tools/background-tasks.js";
-
-/** 需要当前会话才能执行的命令（无会话时直接提示，不静默失败）。 */
-const SESSION_REQUIRED_COMMANDS = new Set(["/clear", "/archive", "/unarchive", "/delete", "/close", "/compact", "/continue", "/system", "/model", "/cwd"]);
 
 /** ⌃T 改动详情：初始展开的 turn 数，也是向上滚动时每批加载的 turn 数。 */
 const DIFF_TURN_BATCH = 2;
@@ -209,7 +192,6 @@ export class ChatApp {
     private readonly layout: ChatLayout;
     private readonly pendingList = new Container();
     private terminalStarted = false;
-    private terminalTitle = "";
     /** pending 列表一次最多显示的消息行数（不含 header），超出时窗口化。 */
     private static readonly PENDING_MAX_VISIBLE = 5;
     /** 按会话隔离的入队消息队列与选中索引。 */
@@ -217,8 +199,10 @@ export class ChatApp {
     /** 只在现有回合仍运行时注入的后台任务完成通知。 */
     private readonly activeTurnSessions = new Set<string>();
     private readonly pendingBackgroundResults = new Map<string, Array<{ text: string; trigger: "pending" }>>();
-    /** 启动期阻断原因（provider 配置无效等）：herdr 语义状态保持 blocked。 */
-    private herdrBlock: string | undefined;
+    /** Herdr / hc / programStatus 状态与元数据同步桥接器。 */
+    private readonly herdr: HerdrBridge;
+    /** 斜杠命令分发与执行器。 */
+    private readonly commands: SlashCommandRunner;
     private readonly unsubscribeBackgroundTaskCompletion: () => void;
     private readonly unsubscribeBackgroundTaskStart: () => void;
     /** 按会话隔离的未发送输入草稿：暂存、防抖与落盘由 DraftStore 统一承担。 */
@@ -256,8 +240,6 @@ export class ChatApp {
     /** 官方 DeepSeek 峰谷倒计时刷新（分钟精度，30s 心跳） */
     private peakCountdownTimer: ReturnType<typeof setInterval> | null = null;
     private spinnerIndex = 0;
-    /** 上次同步给 herdr 的 tab 条（当前会话 + 全部会话）：没变就不重复上报。 */
-    private herdrTabKey: string | undefined;
     private readonly messageComponents = new Map<number, MessageComponents>();
     /** 待执行的运行时重载请求按会话去重；运行时本身是进程级的，执行时会合并它们。 */
     private readonly pendingRuntimeReloads = new Set<string>();
@@ -476,6 +458,52 @@ export class ChatApp {
             createMcpPanel: input => new McpPanel(input),
         });
 
+        this.herdr = new HerdrBridge({
+            currentSessionId: () => this.store.currentSessionId,
+            currentSessionTitle: () => {
+                const sessionId = this.store.currentSessionId;
+                return sessionId ? this.store.sessions.find(item => item.sessionId === sessionId)?.title : undefined;
+            },
+            currentModelSelection: () => this.currentModelSelection,
+            claimedSessionIds: () => this.claimedSessions().map(item => item.sessionId),
+            hasActiveTurn: () => this.hasActiveTurn(),
+            questionBlockedMessage: () => this.questions.blockedMessage(),
+            isTerminalStarted: () => this.terminalStarted,
+            setTerminalTitle: title => this.tui.terminal.setTitle(title),
+        });
+        this.commands = new SlashCommandRunner({
+            agent: this.agent,
+            store: this.store,
+            currentModelSelection: () => this.currentModelSelection,
+            setCurrentModelSelection: selection => { this.currentModelSelection = selection; },
+            currentCwd: () => this.currentCwd(),
+            activateSessionCwd: cwd => this.activateSessionCwd(cwd),
+            enqueueOrSend: (text, images) => this.enqueueOrSend(text, images),
+            recordSubmittedInput: (sessionId, text) => this.recordSubmittedInput(sessionId, text),
+            addToEditorHistory: text => this.editor.addToHistory(text),
+            clearEditorText: () => this.editor.setText(""),
+            dropDraft: sessionId => this.dropDraft(sessionId),
+            restoreFocus: () => this.restoreFocus(),
+            flash: message => this.tui.flash(message),
+            renderStatusBar: () => this.renderStatusBar(),
+            scrollToEnd: () => this.scrollView.scrollToEnd(),
+            persistModelSelection: (sessionId, selection) => this.persistModelSelection(sessionId, selection),
+            applyModelSelection: (sessionId, selection, makeDefault) => this.applyModelSelection(sessionId, selection, makeDefault),
+            openModelPanel: sessionId => this.modelMcp.openModel(sessionId),
+            openMcpPanel: sessionId => this.modelMcp.openMcp(sessionId),
+            openSessionPanel: () => this.openSessionPanel(),
+            openShortcutPanel: () => this.openShortcutPanel(),
+            newSession: () => this.newSession(),
+            clearCurrentSession: () => this.clearCurrentSession(),
+            deleteCurrentSession: () => this.deleteCurrentSession(),
+            closeCurrentSession: () => this.closeCurrentSession(),
+            archiveCurrentSession: () => this.archiveCurrentSession(),
+            unarchiveCurrentSession: () => this.unarchiveCurrentSession(),
+            compactCurrent: instruction => this.compactCurrent(instruction),
+            continueCurrent: () => this.continueCurrent(),
+            requestRuntimeReload: sessionId => this.requestRuntimeReload(sessionId),
+        });
+
         this.restoreFocus();
         this.bindEditor();
         bindGlobalKeys(this.tui, this.createKeyHost());
@@ -616,13 +644,9 @@ export class ChatApp {
         this.syncHerdrMetadata();
     }
 
-    /**
-     * 启动期阻断（provider 配置无效等）：herdr 侧一直显示 blocked 并带原因。
-     * 该阻断不会在运行期解除，后续 sync 会优先保持 blocked。
-     */
+    /** 启动期阻断（provider 配置无效等）：herdr 侧一直显示 blocked 并带原因。 */
     setHerdrBlocked(reason: string): void {
-        this.herdrBlock = reason;
-        this.syncHerdrState();
+        this.herdr.setBlocked(reason);
     }
 
     /** 是否有任何会话在跑：turn 阶段、压缩/续跑与 send 中的回合一起算（不含 clearing/switching 等纯 UI 占位）。 */
@@ -630,59 +654,12 @@ export class ChatApp {
         return this.activeTurnSessions.size > 0 || this.turnState.hasModelActivity();
     }
 
-    /**
-     * 把本实例的聚合状态上报给 herdr：阻塞 > 运行中 > 空闲。
-     * herdr 的 agent 状态是 pane 级，多会话并行时必须看全体而不是刚结束的那个会话。
-     */
     private syncHerdrState(): void {
-        programStatus.sync(this.hasActiveTurn(), this.herdrBlock
-            ? { msg: this.herdrBlock, kind: "auth" }
-            : this.questions.blockedMessage()
-                ? { msg: this.questions.blockedMessage()!, kind: "question" }
-                : undefined);
-        // 同一 source 的 metadata 可能被别的进程 release 清掉：状态每次变化都
-        // 兜底补一次（内部按 5s 节流），否则 pane 会一直缺 session token。
-        herdrReporter.refreshMetadata();
-        if (hcReporter.refreshMetadata()) programStatus.reassert();
-        const block = this.herdrBlock ?? this.questions.blockedMessage();
-        if (block) {
-            herdrReporter.report("blocked", block);
-            return;
-        }
-        herdrReporter.report(this.hasActiveTurn() ? "working" : "idle");
+        this.herdr.syncState();
     }
 
-    /** 展示元数据：标题 + 显示名 + model/session/tabs token。 */
     private syncHerdrMetadata(): void {
-        const sessionId = this.store.currentSessionId;
-        const session = sessionId
-            ? this.store.sessions.find(item => item.sessionId === sessionId)
-            : undefined;
-        const model = this.currentModelSelection?.model
-            ?? getChatApiSettings(this.currentModelSelection).model;
-        this.syncHerdrTerminalTitle(session?.title);
-        programStatus.setTitle(session?.title);
-        this.syncHerdrState();
-        const metadata = {
-            title: session?.title ?? null,
-            displayAgent: "zbot",
-            tokens: {
-                model: model || null,
-                session: sessionId ? sessionId.slice(-8) : null,
-                // 整条 tab 条：单实例多会话时，外部靠它把每个会话分别列出来。
-                tabs: tabSessionToken(this.claimedSessions().map(item => item.sessionId)) ?? null,
-            },
-        };
-        herdrReporter.reportMetadata(metadata);
-        hcReporter.reportMetadata(metadata);
-    }
-
-    private syncHerdrTerminalTitle(rawTitle = ""): void {
-        if (!this.terminalStarted || process.env.HERDR_ENV !== "1") return;
-        const title = normalizeDisplayText(rawTitle.replace(/[\u0080-\u009f]/g, " ")) ?? "";
-        if (title === this.terminalTitle) return;
-        this.tui.terminal.setTitle(title);
-        this.terminalTitle = title;
+        this.herdr.syncMetadata();
     }
 
     private bindEditor(): void {
@@ -842,179 +819,9 @@ export class ChatApp {
         }
         return true;
     }
-    /**
-     * 斜杠命令：先经共享解析层判定（完整命令名 + 参数校验）。
-     * 未知 `/xxx` 按普通文本交给模型；已识别但参数非法则报明确错误。
-     */
+    /** 斜杠命令入口：委托给 SlashCommandRunner，保留方法名以兼容现有测试调用。 */
     private async handleCommand(raw: string, images: ImageAssetRef[] = []): Promise<void> {
-        const parsed = parseSlashCommand(raw);
-        if (parsed.kind === "text") {
-            // 普通文本与编辑器提交口径一致：去掉首尾空白后再交给模型
-            this.enqueueOrSend(raw.trim(), images);
-            return;
-        }
-        if (parsed.kind === "invalid") {
-            const sessionId = this.store.currentSessionId;
-            if (sessionId) this.recordSubmittedInput(sessionId, raw.trim());
-            else this.editor.addToHistory(raw.trim());
-            this.store.pushSystemMessage(parsed.message, sessionId ?? undefined);
-            this.editor.setText("");
-            this.restoreFocus();
-            return;
-        }
-
-        const sessionId = this.store.currentSessionId;
-        const { name, args } = parsed;
-        // /review 等价于用户直接输入评审指令：附加说明拼在固定指令后面一起送给模型
-        if (name === "/review") {
-            this.editor.setText("");
-            this.enqueueOrSend(buildReviewPrompt(args[0]));
-            this.restoreFocus();
-            return;
-        }
-        if (sessionId) this.recordSubmittedInput(sessionId, raw.trim());
-        else this.editor.addToHistory(raw.trim());
-        if (!sessionId && SESSION_REQUIRED_COMMANDS.has(name)) {
-            this.editor.setText("");
-            this.tui.flash("没有打开的会话：直接输入消息即新建，或 ⌃N");
-            return;
-        }
-        switch (name) {
-            case "/new":
-                await this.newSession();
-                break;
-            case "/sessions":
-                if (args[0]) this.showSessionMatches(args[0]);
-                else this.openSessionPanel();
-                break;
-            case "/tasks":
-                await this.showBackgroundTasks(args, sessionId);
-                break;
-            case "/ps":
-                this.showProcesses(sessionId);
-                break;
-            case "/stop":
-                await this.stopWork(args, sessionId);
-                break;
-            case "/reload":
-                await this.requestRuntimeReload(sessionId);
-                break;
-            case "/keys":
-                this.openShortcutPanel();
-                break;
-            case "/clear":
-                await this.clearCurrentSession();
-                break;
-            case "/delete":
-                await this.deleteCurrentSession();
-                break;
-            case "/close":
-                await this.closeCurrentSession();
-                break;
-            case "/archive":
-                await this.archiveCurrentSession();
-                break;
-            case "/unarchive":
-                await this.unarchiveCurrentSession();
-                break;
-            case "/compact":
-                await this.compactCurrent(args[0]);
-                break;
-            case "/cwd":
-                await this.changeCwd(args[0] ?? "");
-                break;
-            case "/continue":
-                await this.continueCurrent();
-                break;
-            case "/system":
-                await this.showSystemPrompt();
-                break;
-            case "/skills":
-                this.store.pushSystemMessage(buildSkillsHelpText(), sessionId ?? undefined);
-                break;
-            case "/mcp":
-                if (args.length > 0) {
-                    await this.applyMcpToggle(args, sessionId ?? undefined);
-                } else if (sessionId) {
-                    this.modelMcp.openMcp(sessionId);
-                } else {
-                    this.store.pushSystemMessage(buildMcpStatusHelpText());
-                }
-                break;
-            case "/model":
-                if (args.length === 0) {
-                    this.modelMcp.openModel(sessionId!);
-                } else if (args[0] === "effort") {
-                    await this.handleEffortCommand(args.slice(1), sessionId ?? undefined);
-                } else {
-                    await this.applyModelCommand(args, sessionId ?? undefined);
-                }
-                break;
-            case "/help":
-                this.store.pushSystemMessage(buildHelpText(), sessionId ?? undefined);
-                break;
-            default:
-                // 解析层只放行已知命令；这里兜底未接入的实现
-                this.store.pushSystemMessage(`命令 ${name} 尚未接入 TUI。`, sessionId ?? undefined);
-        }
-        if (sessionId) {
-            this.dropDraft(sessionId);
-        }
-        this.editor.setText("");
-        this.restoreFocus();
-    }
-
-    private async handleEffortCommand(args: string[], sessionId?: string): Promise<void> {
-        const raw = args[0];
-        const view = describeModelView(this.currentModelSelection);
-        const choices = view.efforts;
-        const currentEffort = effectiveReasoningEffort(this.currentModelSelection);
-
-        if (raw === undefined) {
-            this.store.pushSystemMessage([
-                `当前思考强度: ${currentEffort}`,
-                `用法: /model effort <${choices.join("|")}>`,
-                "说明:",
-                "  - auto: 不传思考强度参数，由上游服务端按默认配置处理",
-                "  - 其他值会按当前协议和厂家直接发送给上游",
-            ].join("\n"), sessionId);
-            return;
-        }
-
-        const resolved = resolveEffort(raw, choices);
-        if (!resolved.ok) {
-            this.store.pushSystemMessage(`⚠️ ${resolved.error}`, sessionId);
-            return;
-        }
-        const normalized = resolved.effort;
-        if (sessionId) {
-            const selection: ChatModelSelection = {
-                provider: view.current.provider,
-                protocol: view.current.protocol as ChatModelSelection["protocol"],
-                model: view.current.model,
-                reasoningEffort: normalized,
-            };
-            try {
-                await this.persistModelSelection(sessionId, selection);
-                this.currentModelSelection = selection;
-                const sessionSummary = this.store.sessions.find(session => session.sessionId === sessionId);
-                if (sessionSummary) sessionSummary.modelSelection = selection;
-                this.store.pushSystemMessage(normalized === "auto"
-                    ? "🧠 当前会话思考强度已设为 auto（不传参数，使用服务端默认）"
-                    : `🧠 当前会话思考强度已设置为: ${normalized}`,
-                sessionId);
-            } catch (error: any) {
-                this.store.pushSystemMessage(`思考强度设置保存失败：${error?.message ?? String(error)}`, sessionId);
-            }
-        } else if (normalized === "auto") {
-            setRuntimeReasoningEffort(undefined);
-            this.store.pushSystemMessage("🧠 思考强度已重置为 auto（不传思考强度参数，走服务端默认）", sessionId);
-        } else {
-            setRuntimeReasoningEffort(normalized);
-            this.store.pushSystemMessage(`🧠 思考强度已设置为: ${normalized}`, sessionId);
-        }
-
-        this.renderStatusBar();
+        await this.commands.handle(raw, images);
     }
 
     /** 模型/强度落盘：优先立即写事件（进程退出不丢），前端替身退回 pending 语义。 */
@@ -1050,11 +857,7 @@ export class ChatApp {
         const sessionSummary = this.store.sessions.find(session => session.sessionId === sessionId);
         if (sessionSummary) sessionSummary.modelSelection = selected;
         this.syncHerdrMetadata();
-        // 换到可用模型后解除启动期阻断，否则 herdr 会一直显示 blocked
-        if (this.herdrBlock && !validateChatApiSettings(getChatApiSettings(selected))) {
-            this.herdrBlock = undefined;
-            this.syncHerdrState();
-        }
+        this.herdr.clearBlockIfModelValid(selected);
         let defaultFailure: string | undefined;
         if (makeDefault) {
             try {
@@ -1071,95 +874,6 @@ export class ChatApp {
             ? `当前会话模型已切换为 ${selected.protocol} · ${selected.model}${effortLabel}；设置默认模型失败：${defaultFailure}`
             : `当前会话模型已切换为 ${selected.protocol} · ${selected.model}${effortLabel}${makeDefault ? "，并设为默认" : ""}`,
         sessionId);
-    }
-
-    /** /model <协议> <模型> [强度|auto]：与面板走同一条落盘路径（不复制业务逻辑）。 */
-    private async applyModelCommand(args: string[], sessionId?: string): Promise<void> {
-        if (!sessionId) {
-            this.tui.flash("没有打开的会话");
-            return;
-        }
-        const [provider, model, effort] = args;
-        // 与 session send 同一条解析：按**目标模型**的档位校验并归一化强度；
-        // "当前档位"要含配置与进程内覆盖（否则切模型会把已设档位静默变成 auto）
-        const resolved = resolveModelUse(
-            getChatModelOptions(),
-            provider,
-            model,
-            effort,
-            effectiveReasoningEffort(this.currentModelSelection),
-        );
-        if (!resolved.ok) {
-            this.store.pushSystemMessage(resolved.error, sessionId);
-            return;
-        }
-        await this.applyModelSelection(sessionId, resolved.selection, false);
-    }
-
-    /** /mcp enable|disable <服务名>：面板勾选的非交互等价入口。 */
-    private async applyMcpToggle(args: string[], sessionId?: string): Promise<void> {
-        const [action, name] = args;
-        if (!sessionId) {
-            this.tui.flash("没有打开的会话");
-            return;
-        }
-        if (this.agent.isSessionBusy(sessionId)) {
-            this.tui.flash("会话执行中，暂不能调整 lazy MCP 工具的下发");
-            return;
-        }
-        const servers = getMcpServersStatus();
-        if (!name || !servers.some(server => server.name === name)) {
-            this.store.pushSystemMessage(
-                `没有这个 MCP 服务：${name ?? "（缺失）"}。可选：${servers.map(server => server.name).join(" | ") || "（无）"}`,
-                sessionId,
-            );
-            return;
-        }
-        try {
-            const enabled = await this.agent.getSessionLazyMcpServers(sessionId);
-            const next = action === "enable"
-                ? [...new Set([...enabled, name])]
-                : enabled.filter(server => server !== name);
-            await this.agent.setSessionLazyMcpServers(sessionId, next);
-            this.store.pushSystemMessage(
-                action === "enable" ? `已为本会话启用 lazy MCP：${name}` : `已为本会话停用 lazy MCP：${name}`,
-                sessionId,
-            );
-        } catch (error: any) {
-            this.store.pushSystemMessage(`MCP 选择保存失败：${error?.message ?? String(error)}`, sessionId);
-        }
-    }
-
-    /** /sessions <查询>：面板的文本视图（面板本身只按键盘搜索，参数不能被静默丢掉）。 */
-    private showSessionMatches(query: string): void {
-        const keyword = query.trim().toLowerCase();
-        const matched = this.store.sessions.filter(session => [session.sessionId, session.title ?? "", session.cwd ?? ""]
-            .some(field => field.toLowerCase().includes(keyword)));
-        if (matched.length === 0) {
-            this.store.pushSystemMessage(`没有匹配「${query}」的会话`);
-            return;
-        }
-        const lines = matched.map(session => [
-            `- ${session.sessionId}`,
-            session.title ? `「${session.title}」` : "",
-            `· ${session.messageCount} 轮`,
-            session.archived ? "· 已归档" : "",
-            session.cwd ? `· ${formatDisplayPath(session.cwd)}` : "",
-        ].filter(Boolean).join(" "));
-        this.store.pushSystemMessage(`匹配「${query}」的会话（${matched.length} 个）：\n${lines.join("\n")}`);
-    }
-
-    private async showSystemPrompt(): Promise<void> {
-        const sessionId = this.store.currentSessionId;
-        if (!sessionId) return;
-
-        try {
-            const systemPrompt = await this.agent.getSystemPrompt(sessionId);
-            this.store.pushSystemMessage(`当前 system prompt：\n\n${systemPrompt || "（空）"}`, sessionId);
-            this.scrollView.scrollToEnd();
-        } catch (error: any) {
-            this.store.pushSystemMessage(`⚠️ system prompt 读取失败: ${error.message}`, sessionId);
-        }
     }
 
     private async clearCurrentSession(): Promise<void> {
@@ -1374,125 +1088,7 @@ export class ChatApp {
         return true;
     }
 
-    /** 列出当前会话运行中的后台 shell 任务。 */
-    private showProcesses(sessionId: string | null): void {
-        if (!sessionId) {
-            this.store.pushSystemMessage("没有打开的会话，无法查看后台任务");
-            return;
-        }
 
-        const running = backgroundTaskManager.list(sessionId).filter(task => task.status === "running");
-        if (running.length === 0) {
-            this.store.pushSystemMessage("没有正在运行的后台任务", sessionId);
-            return;
-        }
-
-        const lines = [`后台任务（${running.length} 个运行中）：`, ""];
-        for (const task of running.slice(0, MAX_SHOWN_BACKGROUND_TASKS)) {
-            const command = truncatePlain(task.command, MAX_TASK_TEXT_COLUMNS);
-            const elapsed = formatElapsed(task.startedAt);
-            lines.push(`  • ${task.id}${elapsed ? ` · ${elapsed}` : ""}  ${command}`);
-
-            const stdoutLine = task.stdout?.trim().split(/\r\n|\r|\n/).at(-1);
-            const stderrLine = task.stderr?.trim().split(/\r\n|\r|\n/).at(-1);
-            if (stdoutLine) lines.push(`    ↳ ${truncatePlain(stdoutLine, MAX_TASK_TEXT_COLUMNS)}`);
-            if (stderrLine) lines.push(`    ↳ 错误：${truncatePlain(stderrLine, MAX_TASK_TEXT_COLUMNS - 6)}`);
-        }
-
-        if (running.length > MAX_SHOWN_BACKGROUND_TASKS) {
-            lines.push(`  …还有 ${running.length - MAX_SHOWN_BACKGROUND_TASKS} 个任务`);
-        }
-        lines.push("", "使用 /stop <task_id> 终止指定任务，/stop 终止全部");
-        this.store.pushSystemMessage(lines.join("\n"), sessionId);
-    }
-
-    /** 终止当前会话的后台任务；无参数或 all 终止全部运行中的任务。 */
-    private async stopWork(args: string[], sessionId: string | null): Promise<void> {
-        const target = args[0]?.trim().toLowerCase();
-        if (!sessionId) {
-            this.store.pushSystemMessage("没有打开的会话，无法终止后台任务");
-            return;
-        }
-
-        if (!target || target === "all") {
-            const running = backgroundTaskManager.list(sessionId).filter(task => task.status === "running");
-            if (running.length === 0) {
-                this.store.pushSystemMessage("没有正在运行的后台任务", sessionId);
-                return;
-            }
-            let stopped = 0;
-            for (const task of running) {
-                if (backgroundTaskManager.stop(task.id, sessionId)) stopped += 1;
-            }
-            this.store.pushSystemMessage(`已请求终止 ${stopped} 个后台任务`, sessionId);
-            return;
-        }
-
-        const task = backgroundTaskManager.get(target, sessionId);
-        if (!task) {
-            this.store.pushSystemMessage(`后台任务不存在或不属于当前会话：${target}`, sessionId);
-            return;
-        }
-        const wasRunning = backgroundTaskManager.stop(target, sessionId);
-        this.store.pushSystemMessage(
-            wasRunning ? `已请求终止后台任务 ${target}` : `后台任务 ${target} 当前状态：${task.status}`,
-            sessionId,
-        );
-    }
-
-    private async showBackgroundTasks(args: string[], sessionId: string | null): Promise<void> {
-        const [rawAction, taskId, rawWaitSeconds] = args;
-        const action = (rawAction ?? "list").toLowerCase();
-        const scope = sessionId ?? undefined;
-
-        if (action === "list") {
-            const tasks = backgroundTaskManager.list(scope);
-            if (tasks.length === 0) {
-                this.store.pushSystemMessage("当前没有后台任务", sessionId ?? undefined);
-                return;
-            }
-            const lines = tasks.map(task => {
-                const command = task.command.replace(/\s+/g, " ").trim();
-                const suffix = task.status === "running" ? "运行中" : task.status;
-                return `- ${task.id} [${suffix}] ${command}`;
-            });
-            this.store.pushSystemMessage(`后台任务：\n${lines.join("\n")}\n\n用法：/tasks status|wait|stop <task_id>`, sessionId ?? undefined);
-            return;
-        }
-
-        if (!taskId) {
-            this.store.pushSystemMessage(`/tasks ${action} 需要 task_id；用法：/tasks ${action} <task_id>`, sessionId ?? undefined);
-            return;
-        }
-
-        if (action === "status") {
-            const task = backgroundTaskManager.get(taskId, scope);
-            this.store.pushSystemMessage(task ? formatBackgroundTaskDetails(task) : `后台任务不存在或不属于当前会话：${taskId}`, sessionId ?? undefined);
-            return;
-        }
-
-        if (action === "wait") {
-            const parsedSeconds = Number(rawWaitSeconds);
-            const waitSeconds = Number.isFinite(parsedSeconds) && parsedSeconds > 0 ? Math.min(600, Math.round(parsedSeconds)) : 10;
-            const task = await backgroundTaskManager.wait(taskId, waitSeconds * 1_000, scope);
-            this.store.pushSystemMessage(task ? formatBackgroundTaskDetails(task) : `后台任务不存在或不属于当前会话：${taskId}`, sessionId ?? undefined);
-            return;
-        }
-
-        if (action === "stop") {
-            const wasRunning = backgroundTaskManager.stop(taskId, scope);
-            const task = backgroundTaskManager.get(taskId, scope);
-            const message = !task
-                ? `后台任务不存在或不属于当前会话：${taskId}`
-                : wasRunning
-                    ? `已请求终止后台任务 ${taskId}`
-                    : `后台任务 ${taskId} 当前状态：${task.status}`;
-            this.store.pushSystemMessage(message, sessionId ?? undefined);
-            return;
-        }
-
-        this.store.pushSystemMessage("用法：/tasks [list|status|wait|stop] [task_id] [wait_seconds]", sessionId ?? undefined);
-    }
 
     /** 判断所有本实例会话是否都已结束当前回合。 */
     private hasBusyLocalTurns(): boolean {
@@ -2310,37 +1906,7 @@ export class ChatApp {
         }
     }
 
-    /** /cwd：无参显示当前目录（~ 缩写），有参切换并落盘到会话。 */
-    private async changeCwd(raw: string): Promise<void> {
-        const sessionId = this.store.currentSessionId;
-        if (!sessionId) return;
 
-        const current = this.currentCwd();
-        if (!raw) {
-            this.store.pushSystemMessage(`当前工作目录：${formatDisplayPath(current)}`, sessionId);
-            return;
-        }
-
-        const resolved = resolveExistingDir(raw, current);
-        if ("error" in resolved) {
-            this.tui.flash(resolved.error);
-            return;
-        }
-        if (resolved.cwd === current) {
-            this.store.pushSystemMessage(`当前工作目录已经是 ${formatDisplayPath(current)}`, sessionId);
-            return;
-        }
-
-        try {
-            await this.agent.setSessionCwd(sessionId, resolved.cwd);
-        } catch (error: any) {
-            this.tui.flash(error?.message ?? String(error));
-            return;
-        }
-        this.activateSessionCwd(resolved.cwd);
-        this.renderStatusBar();
-        this.tui.flash(`工作目录已切换：${formatDisplayPath(resolved.cwd)}`);
-    }
 
     /** 归档会话：保留在列表（面板可见）但从会话条移除；归档当前会话时切到下一个。 */
     private async archiveSessionById(sessionId: string): Promise<void> {
@@ -2970,10 +2536,7 @@ export class ChatApp {
         // tab 条变了（新开、关闭、切换）就是 tabs/session token 变了：对外同步一次。
         // spinner 每 120ms 也会重绘，内容没变就不重复算。
         const tabKey = `${tabs.find(tab => tab.active)?.sessionId ?? ""}|${tabs.map(tab => tab.sessionId).join(",")}`;
-        if (tabKey !== this.herdrTabKey) {
-            this.herdrTabKey = tabKey;
-            this.syncHerdrMetadata();
-        }
+        this.herdr.syncIfTabsChanged(tabKey);
         // Text 左右各留 1 列内边距，预算要先扣掉，否则最后一段会被换行。
         const width = Math.max(1, (this.tui.terminal.columns || 80) - 2);
         const spinner = SPINNER_FRAMES[this.spinnerIndex % SPINNER_FRAMES.length];
@@ -3274,14 +2837,11 @@ export class ChatApp {
     }
 
     forceShutdown(exitCode: number): void {
-        this.syncHerdrTerminalTitle();
         this.unsubscribeProgramStatus();
-        programStatus.release();
-        hcReporter.release();
         this.unregisterRuntime();
         this.stopSpinnerTimer();
         // 强退前同步清状态：微任务队列没有机会在 process.exit 之后继续跑
-        herdrReporter.releaseSync();
+        this.herdr.releaseSync();
         if (this.terminalStarted) {
             try {
                 this.tui.stop({ preserveScreen: true });
@@ -3301,16 +2861,13 @@ export class ChatApp {
     private async exit(exitCode = 0): Promise<void> {
         if (this.exiting) return;
         this.exiting = true;
-        this.syncHerdrTerminalTitle();
         this.unsubscribeProgramStatus();
-        programStatus.release();
-        hcReporter.release();
         // 前端能力先下线：退出过程中不该再有工具把提问/通知投给这个实例
         this.unregisterRuntime();
         this.unsubscribeBackgroundTaskCompletion();
         this.unsubscribeBackgroundTaskStart();
-        // 先释放本实例持有的会话 socket：让等待中的其他实例能立刻接管
-        herdrReporter.release();
+        // 释放 herdr/hc/programStatus 状态并复原终端标题
+        this.herdr.release();
         this.stopSpinnerTimer();
         this.closeActivePanel();
         await this.flushDrafts();
