@@ -9,6 +9,7 @@ import {
     Key,
     matchesKey,
     stripTerminalSequences,
+    truncateToWidth,
     visibleWidth,
 } from "@earendil-works/pi-tui";
 import { PasteAssembler, SessionPasteStore } from "./paste-assembler.js";
@@ -16,7 +17,7 @@ import { isValidSlashCommand } from "./slash-commands.js";
 import { theme } from "./theme.js";
 import type { ImageAssetRef } from "../types/image.js";
 import { createImageAsset } from "../utils/image-assets.js";
-import { readMacOSClipboardImage } from "../utils/macos-clipboard.js";
+import { readClipboardImage } from "../utils/macos-clipboard.js";
 
 function isPromptBorder(line: string): boolean {
     const clean = stripTerminalSequences(line).trim();
@@ -177,13 +178,22 @@ export class PromptEditor extends Editor {
                 const padding = " ".repeat(Math.max(0, visibleWidth(line) - visibleWidth(placeholder)));
                 return prefix + placeholder + padding;
             }
-            let content = isValidCommand && isEditorContent ? theme.commandText(line) : line;
-            if (firstContent === false && index === 0 && this.imageAttachments.length > 0) {
-                const labels = this.imageAttachments.map(image => `🖼 ${image.filename}`).join("  ");
-                content += ` ${theme.dim(labels)}`;
-            }
+            const content = isValidCommand && isEditorContent ? theme.commandText(line) : line;
             return prefix + content;
         });
+
+        if (this.imageAttachments.length > 0) {
+            const chips = this.imageAttachments
+                .map((image, idx) => `🖼 ${idx + 1}. ${image.filename} (${Math.max(1, Math.round(image.sizeBytes / 1024))}K)`)
+                .join("  ");
+            const removeHint = this.getText().length === 0 ? theme.faint("  · ⌫ 移除") : "";
+            const chipLine = truncateToWidth(`  ${theme.dim(chips)}${removeHint}`, width, "…");
+            if (borderIndex >= 0) {
+                result.splice(borderIndex, 0, chipLine);
+            } else {
+                result.push(chipLine);
+            }
+        }
 
         return result;
     }
@@ -197,11 +207,20 @@ export class PromptEditor extends Editor {
 
     private handleInputSequence(data: string): void {
         if (isClipboardPasteKey(data)) {
-            const clipboardImage = readMacOSClipboardImage();
+            const clipboardImage = readClipboardImage();
             if (clipboardImage) {
                 void this.attachClipboardImage(clipboardImage);
                 return;
             }
+        }
+
+        if (matchesKey(data, Key.backspace) && this.getText().length === 0 && this.imageAttachments.length > 0) {
+            const removed = this.imageAttachments.pop()!;
+            this.onImagesChanged?.();
+            this.tui.requestRender();
+            const tui = this.tui as unknown as { flash?: (text: string) => void };
+            tui.flash?.(`已移除图片 ${removed.filename}`);
+            return;
         }
 
         if (matchesKey(data, Key.up) || matchesKey(data, Key.down)) {

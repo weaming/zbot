@@ -21,3 +21,38 @@ export function readMacOSClipboardImage(
     }
 }
 
+/**
+ * 读取系统剪贴板中的 PNG 图片（支持 macOS `pbpaste` 与 Linux Wayland `wl-paste` / X11 `xclip`）。
+ * 文字剪贴板或未安装剪贴板工具时静默返回 undefined。
+ */
+export function readClipboardImage(
+    platform: NodeJS.Platform = process.platform,
+    env: NodeJS.ProcessEnv = process.env,
+    exec: (cmd: string, args: string[]) => Buffer = (cmd, args) =>
+        execFileSync(cmd, args, { maxBuffer: MAX_CLIPBOARD_BYTES, stdio: ["ignore", "pipe", "ignore"] }),
+): Buffer | undefined {
+    const candidates: Array<{ cmd: string; args: string[] }> = [];
+    if (platform === "darwin") {
+        candidates.push({ cmd: "pbpaste", args: ["-Prefer", "png"] });
+    } else if (platform === "linux") {
+        if (env.WAYLAND_DISPLAY) {
+            candidates.push({ cmd: "wl-paste", args: ["--no-newline", "--type", "image/png"] });
+        }
+        candidates.push({ cmd: "xclip", args: ["-selection", "clipboard", "-t", "image/png", "-o"] });
+        if (!env.WAYLAND_DISPLAY) {
+            candidates.push({ cmd: "wl-paste", args: ["--no-newline", "--type", "image/png"] });
+        }
+    } else {
+        return undefined;
+    }
+
+    for (const { cmd, args } of candidates) {
+        try {
+            const data = exec(cmd, args);
+            if (isPng(data)) return data;
+        } catch {
+            // 剪贴板不含图片或工具未安装，继续尝试下一个候选项
+        }
+    }
+    return undefined;
+}
