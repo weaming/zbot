@@ -5,7 +5,7 @@ import type { ChatCompletionChunk } from "openai/resources/chat/completions/comp
 import { patchArgumentsJson } from "../../utils/patch-args.js";
 import { partialAssistantMessage } from "../../utils/stream-recovery.js";
 import { GptTextFilter } from "./gpt-text.js";
-import { isReasoningPlaceholder } from "../../utils/reasoning-placeholder.js";
+import { ReasoningPlaceholderFilter, stripReasoningPlaceholder } from "../../utils/reasoning-placeholder.js";
 
 interface ChatStreamChunk extends Omit<ChatCompletionChunk, "choices"> {
   x_usage_source?: string;
@@ -42,6 +42,7 @@ export async function collectChatStream(
   requestModel?: string,
 ): Promise<{ assistantMsg: any; usage: any; model: string; finishReason: string }> {
   const textFilter = new GptTextFilter(requestModel);
+  const reasoningFilter = new ReasoningPlaceholderFilter();
   let content = "";
   let reasoningContent = "";
   const finishText = async (): Promise<void> => {
@@ -50,6 +51,13 @@ export async function collectChatStream(
     await persistDelta?.({ text });
     content += text;
     emit({ type: "text_delta", delta: text });
+  };
+  const finishReasoning = async (): Promise<void> => {
+    const reasoning = reasoningFilter.finish();
+    if (!reasoning) return;
+    await persistDelta?.({ reasoning });
+    reasoningContent += reasoning;
+    emit({ type: "reasoning_delta", delta: reasoning });
   };
   const toolCalls = new Map<number, {
     id: string;
@@ -74,6 +82,7 @@ export async function collectChatStream(
       const choice = chunk.choices?.[0];
       const delta = choice?.delta ?? {};
       const text = textFilter.push(delta.content ?? "");
+      const reasoning = delta.reasoning_content ? reasoningFilter.push(delta.reasoning_content) : "";
       // Chat chunk 没有与 Responses 相同的事件 type；正文、reasoning 和工具参数可同帧出现。
       const toolDeltas = (delta.tool_calls ?? []).map((call: any) => ({
         ...call,
@@ -84,7 +93,7 @@ export async function collectChatStream(
       const toolDeltaArgs = (call: any) => call?.custom?.input ?? call?.function?.arguments;
       const streamDelta: StreamDelta = {
         ...(text ? { text } : {}),
-        ...(delta.reasoning_content ? { reasoning: delta.reasoning_content } : {}),
+        ...(reasoning ? { reasoning } : {}),
         ...(toolDeltas.length > 0 ? { toolCalls: toolDeltas.map((call: any) => ({
           index: call.index,
           ...(call.id ? { id: call.id } : {}),
@@ -103,9 +112,9 @@ export async function collectChatStream(
         content += text;
         emit({ type: "text_delta", delta: text });
       }
-      if (delta.reasoning_content) {
-        reasoningContent += delta.reasoning_content;
-        emit({ type: "reasoning_delta", delta: delta.reasoning_content });
+      if (reasoning) {
+        reasoningContent += reasoning;
+        emit({ type: "reasoning_delta", delta: reasoning });
       }
       if (toolDeltas.length > 0) {
         for (const tc of toolDeltas) {
@@ -139,10 +148,12 @@ export async function collectChatStream(
     }
   } catch (error) {
     await finishText();
+    await finishReasoning();
     throw withPartialMessage(error, partialAssistantMessage(content, reasoningContent, [...toolCalls.values()]));
   }
 
   await finishText();
+  await finishReasoning();
 
   for (const [index, slot] of toolCalls) {
     emit({
@@ -155,7 +166,8 @@ export async function collectChatStream(
   }
 
   const assistantMsg: any = { role: "assistant", content: content || null };
-  if (reasoningContent && !isReasoningPlaceholder(reasoningContent)) assistantMsg.reasoning_content = reasoningContent;
+  const cleanedReasoning = stripReasoningPlaceholder(reasoningContent);
+  if (cleanedReasoning) assistantMsg.reasoning_content = cleanedReasoning;
   if (toolCalls.size > 0) {
     assistantMsg.tool_calls = [...toolCalls.entries()]
       .sort(([left], [right]) => left - right)

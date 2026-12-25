@@ -5,7 +5,7 @@ import type { ChatMessage } from "../../types/session.js";
 import { patchArgumentsJson } from "../../utils/patch-args.js";
 import { partialAssistantMessage } from "../../utils/stream-recovery.js";
 import { cleanGptText, GptTextFilter } from "./gpt-text.js";
-import { isReasoningPlaceholder } from "../../utils/reasoning-placeholder.js";
+import { ReasoningPlaceholderFilter, stripReasoningPlaceholder } from "../../utils/reasoning-placeholder.js";
 
 /** 将 Responses 协议事件聚合为内部响应，并发出界面事件。 */
 export async function collectResponsesStream(
@@ -15,6 +15,7 @@ export async function collectResponsesStream(
   requestModel?: string,
 ): Promise<any> {
   const textFilter = new GptTextFilter(requestModel);
+  const reasoningFilter = new ReasoningPlaceholderFilter();
   const emitText = async (rawText: string): Promise<void> => {
     const text = textFilter.push(rawText);
     if (!text) return;
@@ -26,6 +27,20 @@ export async function collectResponsesStream(
     if (!text) return;
     await persistDelta?.({ text });
     emit({ type: "text_delta", delta: text });
+  };
+  const emitReasoning = async (rawReasoning: string): Promise<void> => {
+    const reasoning = reasoningFilter.push(rawReasoning);
+    if (!reasoning) return;
+    await persistDelta?.({ reasoning });
+    partialReasoning += reasoning;
+    emit({ type: "reasoning_delta", delta: reasoning });
+  };
+  const finishReasoning = async (): Promise<void> => {
+    const reasoning = reasoningFilter.finish();
+    if (!reasoning) return;
+    await persistDelta?.({ reasoning });
+    partialReasoning += reasoning;
+    emit({ type: "reasoning_delta", delta: reasoning });
   };
   let completedResponse: any;
   const outputItems: any[] = [];
@@ -57,6 +72,7 @@ export async function collectResponsesStream(
             functionCalls.clear();
             partialText = "";
             await finishText();
+            reasoningFilter.reset();
             partialReasoning = "";
             activeSearches.clear();
             finishedSearches = 0;
@@ -77,9 +93,7 @@ export async function collectResponsesStream(
         }
         case "response.reasoning_summary_text.delta":
         case "response.reasoning_text.delta": {
-          await persistDelta?.({ reasoning: event.delta });
-          partialReasoning += event.delta;
-          emit({ type: "reasoning_delta", delta: event.delta });
+          await emitReasoning(event.delta);
           break;
         }
         case "response.output_item.added": {
@@ -156,8 +170,9 @@ export async function collectResponsesStream(
           emit({ type: "progress", message: "正在压缩上下文..." });
           break;
         case "response.reasoning_text.done": {
-          const text = typeof event.text === "string" ? event.text : "";
+          const text = typeof event.text === "string" ? stripReasoningPlaceholder(event.text) : "";
           if (partialReasoning.length === 0 && text) {
+            reasoningFilter.reset();
             await persistDelta?.({ reasoning: text });
             partialReasoning = text;
             emit({ type: "reasoning_delta", delta: text });
@@ -278,11 +293,13 @@ export async function collectResponsesStream(
     }
   } catch (error) {
     await finishText();
+    await finishReasoning();
     const text = cleanGptText(partialText, requestModel);
     throw withPartialMessage(error, partialAssistantMessage(text, partialReasoning, [...functionCalls.values()]));
   }
 
   await finishText();
+  await finishReasoning();
 
   for (const call of functionCalls.values()) {
     emit({
@@ -317,7 +334,7 @@ export async function collectResponsesStream(
       : { type: "function_call", id: call.id, call_id: call.id, name: call.name, arguments: call.arguments }));
   const mergedOutput = missingCalls.length > 0 ? [...output, ...missingCalls] : output;
   if (completedResponse) completedResponse.output = mergedOutput;
-  const reasoning = partialReasoning && !isReasoningPlaceholder(partialReasoning) ? partialReasoning : "";
+  const reasoning = stripReasoningPlaceholder(partialReasoning);
   if (completedResponse && reasoning) completedResponse.reasoning_content = reasoning;
   return completedResponse ?? {
     model,

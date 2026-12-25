@@ -14,6 +14,7 @@ import { isPeerSendTool, parsePeerSendCall } from "../tools/tool-kinds.js";
 import { parsePeerResultText } from "../utils/peer-result.js";
 import { isUlid, shortSessionId } from "../utils/session-id.js";
 import { formatToolArguments } from "../utils/tool-progress.js";
+import { stripReasoningPlaceholder } from "../utils/reasoning-placeholder.js";
 
 /**
  * 单次工具调用的参数超过这个长度就不带原文（只给 argumentSize）：
@@ -254,8 +255,8 @@ export function toSessionEventView(event: AgentEvent): SessionEventView | null {
                         message: {
                             role,
                             ...(typeof message.content === "string" && message.content ? { content: message.content } : {}),
-                            // 只有"有没有想过"这件事有意义，推理正文不进响应
-                            ...(typeof message.reasoning_content === "string" && message.reasoning_content
+                            // 只有"有没有想过"这件事有意义，推理正文不进响应（纯占位不算思考）
+                            ...(typeof message.reasoning_content === "string" && stripReasoningPlaceholder(message.reasoning_content)
                                 ? { hasReasoning: true }
                                 : {}),
                             ...(toolCalls.length > 0

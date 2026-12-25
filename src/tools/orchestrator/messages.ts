@@ -10,7 +10,7 @@
 import type { ChatMessage } from "../../types/session.js";
 import type { ToolImageContent } from "../tool-interface.js";
 import type { InputAudioContent } from "../../types/audio.js";
-import { REASONING_PLACEHOLDER } from "../../utils/reasoning-placeholder.js";
+import { REASONING_PLACEHOLDER, sanitizeReasoningOutputItems, stripReasoningPlaceholder } from "../../utils/reasoning-placeholder.js";
 import { materializeImageMessages } from "../../utils/image-assets.js";
 import { isApplyPatchTool } from "../tool-kinds.js";
 import { patchArgumentsJson, patchFromArguments } from "../../utils/patch-args.js";
@@ -166,7 +166,7 @@ function responseImagePart(part: any): any {
 /** 落盘的 reasoning_content 不是协议字段，只用来补 reasoning 项的明文。 */
 function reasoningTextOf(message: ChatMessage): string {
   const reasoning = (message as ChatMessage & { reasoning_content?: unknown }).reasoning_content;
-  return typeof reasoning === "string" ? reasoning.trim() : "";
+  return typeof reasoning === "string" ? stripReasoningPlaceholder(reasoning).trim() : "";
 }
 
 function hasPlaintextReasoning(items: any[]): boolean {
@@ -182,13 +182,15 @@ function hasPlaintextReasoning(items: any[]): boolean {
  * 补出来的项不带 id —— 上游不认客户端编的 id，省略即视为本次新项。
  */
 function withReasoningBackfill(items: any[], message: ChatMessage): any[] {
-  if (items.length === 0 || hasPlaintextReasoning(items)) return items;
+  if (items.length === 0) return items;
+  const sanitized = sanitizeReasoningOutputItems(items);
+  if (hasPlaintextReasoning(sanitized)) return sanitized;
   return [
     {
       type: "reasoning",
       content: [{ type: "reasoning_text", text: reasoningTextOf(message) || REASONING_PLACEHOLDER }],
     },
-    ...items,
+    ...sanitized,
   ];
 }
 
