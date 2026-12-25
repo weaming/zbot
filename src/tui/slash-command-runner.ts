@@ -121,6 +121,14 @@ export class SlashCommandRunner {
             return;
         }
 
+        // 在执行命令前清理本次命令自身对应的输入与草稿，
+        // 避免 /compact、/continue 等异步命令执行期间用户新输入的内容在结束时被清空，
+        // 也避免 /new、/close、/archive、/delete 切换会话后误清目标会话恢复的草稿。
+        if (sessionId) {
+            this.host.dropDraft(sessionId);
+        }
+        this.host.clearEditorText();
+
         switch (name) {
             case "/new":
                 await this.host.newSession();
@@ -203,10 +211,6 @@ export class SlashCommandRunner {
                 this.host.store.pushSystemMessage(`命令 ${name} 尚未接入 TUI。`, sessionId ?? undefined);
         }
 
-        if (sessionId) {
-            this.host.dropDraft(sessionId);
-        }
-        this.host.clearEditorText();
         this.host.restoreFocus();
     }
 

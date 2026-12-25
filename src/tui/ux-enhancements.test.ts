@@ -217,6 +217,62 @@ describe("P1-3: /clear 与 /delete 5 秒二次确认", () => {
         await empty.runner.handle("/delete");
         expect(empty.getDeleted()).toBe(1);
     });
+
+    test("执行 /compact 等异步命令期间新输入的文字与草稿不会被命令结束清空", async () => {
+        const store = new ChatStore();
+        store.setCurrentSession("s1");
+        let editorText = "/compact";
+        let draftText: string | undefined = "/compact";
+        let resolveCompact!: () => void;
+
+        const host: SlashCommandHost = {
+            agent: {} as SlashCommandHost["agent"],
+            store,
+            currentModelSelection: () => undefined,
+            setCurrentModelSelection: () => {},
+            currentCwd: () => "/tmp",
+            activateSessionCwd: () => {},
+            enqueueOrSend: () => {},
+            recordSubmittedInput: () => {},
+            addToEditorHistory: () => {},
+            clearEditorText: () => { editorText = ""; },
+            dropDraft: () => { draftText = undefined; },
+            restoreFocus: () => {},
+            flash: () => {},
+            renderStatusBar: () => {},
+            scrollToEnd: () => {},
+            persistModelSelection: async () => {},
+            applyModelSelection: async () => {},
+            openModelPanel: () => {},
+            openMcpPanel: () => {},
+            openSessionPanel: () => {},
+            openShortcutPanel: () => {},
+            newSession: async () => {},
+            clearCurrentSession: async () => {},
+            deleteCurrentSession: async () => {},
+            closeCurrentSession: async () => {},
+            archiveCurrentSession: async () => {},
+            unarchiveCurrentSession: async () => {},
+            compactCurrent: () => new Promise<void>(resolve => { resolveCompact = resolve; }),
+            continueCurrent: async () => {},
+            requestRuntimeReload: async () => {},
+        };
+
+        const runner = new SlashCommandRunner(host);
+        const pending = runner.handle("/compact");
+
+        // 命令发起时已清空本次命令文本，随后用户在压缩期间输入新内容
+        expect(editorText).toBe("");
+        expect(draftText).toBeUndefined();
+        editorText = "压缩完接着改这部分代码";
+        draftText = editorText;
+
+        resolveCompact();
+        await pending;
+
+        expect(editorText).toBe("压缩完接着改这部分代码");
+        expect(draftText).toBe("压缩完接着改这部分代码");
+    });
 });
 
 describe("P1-4: PromptEditor 附件 chip 行与空输入退格移除", () => {
